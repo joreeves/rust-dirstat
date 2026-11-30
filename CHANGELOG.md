@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-30
+
 ### Fixed
 
 - Updates no longer stall at "Finishing installation…" with the installer window left open.
@@ -91,7 +93,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/joreeves/rust-dirstat/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/joreeves/rust-dirstat/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/joreeves/rust-dirstat/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/joreeves/rust-dirstat/compare/v0.2.0...v0.3.0
