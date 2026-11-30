@@ -194,6 +194,11 @@ fn download_to(asset: &Asset, path: &Path, received: &AtomicU64) -> anyhow::Resu
     Ok(())
 }
 
+/// Where [`run_installer`] has the installer write its log: next to the installer.
+pub fn installer_log(installer: &Path) -> PathBuf {
+    installer.with_file_name("setup.log")
+}
+
 /// Starts the downloaded installer to upgrade this copy in place. It shows only a progress
 /// window and keeps the options chosen at the first install. With `relaunch`, it opens
 /// rust-dirstat again when it's done. Exit right after this, so the installer can replace the
@@ -201,6 +206,10 @@ fn download_to(asset: &Asset, path: &Path, received: &AtomicU64) -> anyhow::Resu
 pub fn run_installer(path: &Path, relaunch: bool) -> anyhow::Result<()> {
     let mut command = std::process::Command::new(path);
     command.args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
+    // A log of each step, next to the installer, in case an update goes wrong.
+    let mut log = std::ffi::OsString::from("/LOG=");
+    log.push(installer_log(path));
+    command.arg(log);
     if relaunch {
         command.arg("/relaunch=1");
     }
@@ -276,6 +285,13 @@ mod tests {
         assert!(is_install_dir(dir.path()));
         // Running from target\ in a checkout is not an installed copy.
         assert!(!installed_copy());
+    }
+
+    #[test]
+    fn the_installer_log_goes_next_to_the_installer() {
+        let dir = std::env::temp_dir().join("rust-dirstat-update");
+        let log = installer_log(&dir.join("rust-dirstat-v1.2.3-windows-x64-setup.exe"));
+        assert_eq!(log, dir.join("setup.log"));
     }
 
     /// Downloads the latest release's installer from GitHub (needs the network):
