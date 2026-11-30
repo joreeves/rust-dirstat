@@ -128,6 +128,59 @@ jobs:
             if ($p.ExitCode -ne 0) { throw "$installer exited with $($p.ExitCode)" }
           }
           function PathEntries { @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir }).Count }
+          # The uninstaller hands off to a copy of itself and returns early, so wait for it.
+          function Uninstall {
+            Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Test-Path $exe) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+            Start-Sleep -Seconds 2
+            if (Test-Path $exe) { throw "uninstall left $exe behind" }
+            if (Test-Path $shortcut) { throw "uninstall left the Start menu shortcut" }
+            if ((PathEntries) -ne 0) { throw "uninstall left the PATH entry" }
+          }
+
+          # Setup tells running programs about a PATH change by sending a message to every window
+          # and waiting on each, which can stall the end of an install. Only installs that change
+          # PATH may do that: count the broadcasts with a hidden window that logs each one.
+          $broadcastLog = "$env:RUNNER_TEMP\environment-broadcasts.txt"
+          $listener = "$env:RUNNER_TEMP\environment-listener.ps1"
+          Set-Content $listener -Encoding utf8 -Value @'
+          param($Log)
+          Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
+          using System.IO;
+          using System.Runtime.InteropServices;
+          using System.Windows.Forms;
+          public class EnvironmentListener : NativeWindow {
+              readonly string log;
+              public EnvironmentListener(string log) {
+                  this.log = log;
+                  CreateHandle(new CreateParams());  // hidden and top-level: broadcasts reach it
+                  File.WriteAllText(log, "");
+              }
+              protected override void WndProc(ref Message m) {
+                  // WM_SETTINGCHANGE for "Environment"
+                  if (m.Msg == 0x001A && m.LParam != System.IntPtr.Zero && Marshal.PtrToStringUni(m.LParam) == "Environment")
+                      File.AppendAllText(log, "Environment\r\n");
+                  base.WndProc(ref m);
+              }
+          }
+          "@
+          $window = New-Object EnvironmentListener $Log
+          [System.Windows.Forms.Application]::Run()
+          '@
+          $listenerProcess = Start-Process powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $listener, $broadcastLog -WindowStyle Hidden -PassThru
+          $deadline = (Get-Date).AddSeconds(60)
+          while (-not (Test-Path $broadcastLog)) {
+            if ($listenerProcess.HasExited -or (Get-Date) -gt $deadline) { throw "the broadcast listener did not start" }
+            Start-Sleep -Milliseconds 250
+          }
+          function Broadcasts { @(Get-Content $broadcastLog).Count }
+          function ExpectBroadcasts($before, $min, $max, $what) {
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Broadcasts) - $before -lt $min -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+            $sent = (Broadcasts) - $before
+            if ($sent -lt $min -or $sent -gt $max) { throw "$what sent $sent environment-change broadcasts (expected $min to $max)" }
+          }
 
           # Upgrade test: install the latest published release first, if there is one.
           $previous = "$env:RUNNER_TEMP\previous-release"
@@ -135,7 +188,10 @@ jobs:
           $old = Get-ChildItem $previous -Filter '*-setup.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($old) { "Installing the previous release: $($old.Name)"; Install $old.FullName } else { "No previous release to upgrade from." }
 
+          $before = Broadcasts
           Install $setup
+          # Over the previous release, PATH already has the folder; a first install adds it.
+          if ($old) { ExpectBroadcasts $before 0 0 'the upgrade' } else { ExpectBroadcasts $before 1 9 'the first install' }
           $out = & $exe --version
           if ($out -ne "rust-dirstat ${{ steps.version.outputs.version }}") { throw "unexpected --version output: $out" }
           if (Test-Path (Join-Path $dir 'dirstat.exe')) { throw "upgrade left the old dirstat.exe behind" }
@@ -144,17 +200,23 @@ jobs:
           if ($target -ine $exe) { throw "Start menu shortcut points to $target" }
           if ((PathEntries) -ne 1) { throw "install folder is not on the user PATH once" }
 
+          $before = Broadcasts
           Install $setup  # reinstall over the top
+          ExpectBroadcasts $before 0 0 'the reinstall'
           if ((PathEntries) -ne 1) { throw "reinstall changed the PATH entry count to $(PathEntries)" }
           if (Get-Process rust-dirstat -ErrorAction SilentlyContinue) { throw "a silent install started the app" }
 
-          # The app's updater: a silent upgrade that keeps the previous options and starts the
-          # app again (/relaunch=1). Wait for setup itself only: Start-Process -Wait would also
-          # wait for the app it starts, which keeps running.
-          $p = Start-Process $setup -ArgumentList '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/relaunch=1' -PassThru
+          # The app's updater: a silent upgrade that keeps the previous options, logs its steps and
+          # starts the app again (/relaunch=1). Wait for setup itself only: Start-Process -Wait
+          # would also wait for the app it starts, which keeps running.
+          $updateLog = "$env:RUNNER_TEMP\update-setup.log"
+          $before = Broadcasts
+          $p = Start-Process $setup -ArgumentList '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$updateLog", '/relaunch=1' -PassThru
           $null = $p.Handle  # keeps the exit code readable after it exits
-          if (-not $p.WaitForExit(300000)) { throw "the updater's install did not finish within 5 minutes" }
-          if ($p.ExitCode -ne 0) { throw "the updater's install exited with $($p.ExitCode)" }
+          if (-not $p.WaitForExit(300000)) { Get-Content $updateLog -ErrorAction SilentlyContinue; throw "the updater's install did not finish within 5 minutes" }
+          if ($p.ExitCode -ne 0) { Get-Content $updateLog -ErrorAction SilentlyContinue; throw "the updater's install exited with $($p.ExitCode)" }
+          ExpectBroadcasts $before 0 0 "the updater's install"
+          if (-not (Select-String -Path $updateLog -SimpleMatch 'PATH stays the same.' -Quiet)) { Get-Content $updateLog; throw "the updater's install log doesn't say PATH stays the same" }
           if ((PathEntries) -ne 1) { throw "the updater's install changed the PATH entry count to $(PathEntries)" }
           $deadline = (Get-Date).AddSeconds(30)
           while (-not ($app = Get-Process rust-dirstat -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
@@ -163,15 +225,19 @@ jobs:
           $app | Stop-Process -Force
           Start-Sleep -Seconds 2
 
-          # The uninstaller hands off to a copy of itself and returns early, so wait for it.
-          Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
-          $deadline = (Get-Date).AddSeconds(60)
-          while ((Test-Path $exe) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
-          Start-Sleep -Seconds 2
-          if (Test-Path $exe) { throw "uninstall left $exe behind" }
-          if (Test-Path $shortcut) { throw "uninstall left the Start menu shortcut" }
-          if ((PathEntries) -ne 0) { throw "uninstall left the PATH entry" }
-          "Install, upgrade and uninstall all worked."
+          # Removing the PATH entry tells running programs.
+          $before = Broadcasts
+          Uninstall
+          ExpectBroadcasts $before 1 9 'the uninstall'
+
+          # A fresh install of this build adds the PATH entry and tells running programs.
+          $before = Broadcasts
+          Install $setup
+          ExpectBroadcasts $before 1 9 'a fresh install'
+          if ((PathEntries) -ne 1) { throw "a fresh install did not add the install folder to PATH" }
+          Uninstall
+          Stop-Process -Id $listenerProcess.Id -ErrorAction SilentlyContinue
+          "Install, upgrade, update and uninstall all worked."
           exit 0  # the release download above may have set a non-zero exit code
 
       - uses: actions/upload-artifact@v7

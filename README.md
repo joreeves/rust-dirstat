@@ -78,6 +78,7 @@ Also:
 - **What the check sends:** one request to `api.github.com`, carrying only the app's name and version. Nothing is downloaded until you click **Update**.
 - **When offline:** the check fails silently.
 - **From a terminal:** `rust-dirstat check-update` checks; `rust-dirstat update` downloads and runs the installer.
+- **If an update goes wrong:** the installer logs each step to `%TEMP%\rust-dirstat-update\setup.log`.
 - **To turn the check off:** set the environment variable `DIRSTAT_NO_UPDATE_CHECK=1`.
 
 ## Usage

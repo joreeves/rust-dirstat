@@ -6,6 +6,16 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Updates no longer stall at "Finishing installation…" with the installer window left open.
+  At the end of every install, the installer told all running programs that PATH had changed,
+  then waited on each one to answer. One slow program could hold it there for minutes. Now
+  it does that only when the install actually adds or removes the PATH entry, which updates
+  never do.
+- The installer started by an update writes a log to
+  `%TEMP%\rust-dirstat-update\setup.log`, so a failed update can be looked into.
+
 ## [0.5.0] - 2026-11-11
 
 ### Added

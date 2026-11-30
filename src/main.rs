@@ -205,10 +205,11 @@ fn install_update() -> ExitCode {
         }
         job.join().expect("download thread")
     });
-    let started = downloaded.and_then(|path| update::run_installer(&path, false));
+    let started = downloaded.and_then(|path| update::run_installer(&path, false).map(|()| path));
     match started {
-        Ok(()) => {
+        Ok(path) => {
             println!("Installing {name} {}: the installer shows its progress and closes when it's done.", release.version);
+            println!("Its log: {}", update::installer_log(&path).display());
             ExitCode::SUCCESS
         }
         Err(e) => {

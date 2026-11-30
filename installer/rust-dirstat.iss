@@ -11,7 +11,7 @@
 ;   - upgrades an existing installation in place (closing a running copy first);
 ;   - registers an uninstaller under Settings > Apps.
 ; Silent install: setup.exe /VERYSILENT [/TASKS="addtopath,desktopicon"] [/ALLUSERS]
-; The app's own updater runs: setup.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /relaunch=1
+; The app's own updater runs: setup.exe /SILENT /SUPPRESSMSGBOXES /NORESTART /relaunch=1 /LOG=...
 ; (an upgrade that keeps the previous options and starts rust-dirstat again at the end).
 
 #ifndef AppVersion
@@ -62,7 +62,10 @@ UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExe}
 CloseApplications=yes
 RestartApplications=no
-ChangesEnvironment=yes
+; Tell running programs about the new PATH only when this install changes it. Setup does that by
+; sending a message to every open window and waiting on each, which can stall the end of the
+; install for minutes; updates (the PATH entry is already right) skip it.
+ChangesEnvironment=PathChanges
 
 [Tasks]
 Name: "addtopath"; Description: "Add to PATH, so ""rust-dirstat"" works in a terminal"; GroupDescription: "Command line:"
@@ -169,6 +172,24 @@ begin
   Kept := WithoutDir(Path, Dir, Found);
   if Found then
     RegWriteExpandStringValue(EnvRoot, EnvKey, 'Path', Kept);
+end;
+
+// Whether CurStepChanged below will change PATH: add the install folder when the addtopath task
+// is selected and it isn't there yet, or remove it when the task isn't selected and it is.
+// Used by ChangesEnvironment, which Setup evaluates before installing.
+function PathChanges: Boolean;
+var
+  Path: String;
+  Found: Boolean;
+begin
+  if not RegQueryStringValue(EnvRoot, EnvKey, 'Path', Path) then
+    Path := '';
+  WithoutDir(Path, ExpandConstant('{app}'), Found);
+  Result := Found <> WizardIsTaskSelected('addtopath');
+  if Result then
+    Log('PATH will change: running programs are told at the end of the install.')
+  else
+    Log('PATH stays the same.');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
