@@ -210,10 +210,13 @@ mod tests {
 
     #[test]
     fn csv_paths_for_multi_drive_tree() {
-        let file = |n: &str, s: u64| ScanNode { name: n.into(), size: s, flags: 0, children: vec![] };
-        let c = Tree::from_scan("C:\\", ScanNode { name: "C".into(), size: 0, flags: flags::DIR, children: vec![file("a.txt", 5)] });
-        let d = Tree::from_scan("D:\\", ScanNode { name: "D".into(), size: 0, flags: flags::DIR, children: vec![file("b.bin", 9)] });
-        let t = Tree::combine(vec![c, d]);
+        use crate::model::{Entry, NodeId};
+        let entry = |n: &str, size: u64, flags: u8| Entry { name: n.into(), size, flags };
+        let mut t = Tree::virtual_root("C:\\ + D:\\");
+        let c = t.add_listing(t.root(), false, [entry("C:\\", 0, flags::DIR), entry("D:\\", 0, flags::DIR)]);
+        t.add_listing(c, false, [entry("a.txt", 5, 0)]);
+        t.add_listing(NodeId(c.0 + 1), false, [entry("b.bin", 9, 0)]);
+        t.settle();
         let mut out = Vec::new();
         write_csv(&t, t.root(), None, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();

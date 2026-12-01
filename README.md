@@ -12,6 +12,7 @@ A WinDirStat-style disk usage analyzer for Windows, written in Rust. It scans dr
 ## Features
 
 - **Fast NTFS scans.** Run as administrator, rust-dirstat reads the drive's Master File Table directly instead of walking folders, so even millions of files take seconds. Without admin rights it uses a parallel folder walk, and the status bar says why.
+- **Results while it scans.** The tree, the file types and the treemap fill in as a scan runs, so you can start looking around right away.
 - **Several drives at once.** Select drives and scan them together into one combined view.
 - **Compare two drives or folders**, such as a disk and its backup. You see what is only on one side and what differs in size.
 - **Linked views.** Clicking a tile selects it in the tree, and the reverse. Double-click a tile to zoom into it. Click a file type to highlight its tiles.
@@ -88,6 +89,15 @@ Run `rust-dirstat.exe` to open the window.
 - **Combined view:** several drives appear side by side under one root (`C:\ + D:\`). A drive that can't be scanned is skipped, and the status bar says why.
 - **Rescan** scans the same drives or folder again.
 - **Fast scan:** click **Restart as administrator** to use the MFT scan.
+
+While a scan walks the folders, what it has found so far is already on screen, and the tree, the file types and the treemap keep growing until it is done:
+
+![A scan in progress: the tree and treemap show the folders read so far](docs/screenshots/scanning.png)
+
+- **Using it meanwhile:** you can select, expand, zoom and open things. Deleting and rescanning a folder wait until the scan has finished.
+- **Folders not read yet** are shown dimmed, with a size of 0.
+- **Cancel** stops the scan and discards what it found.
+- **MFT scans** show a progress bar instead. The file table lists files in no particular order, so no folder is complete until all of it has been read, which takes seconds.
 
 From a terminal:
 
@@ -194,8 +204,9 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 
 | Path | What it does |
 |---|---|
-| `src/model.rs` | Arena tree (`Tree`, `NodeId`): bottom-up totals, largest-first order, per-extension stats, remove/graft for deletes and rescans, combining several drives |
-| `src/scan/walk.rs` | Parallel `std::fs` walker (rayon) |
+| `src/model.rs` | Arena tree (`Tree`, `NodeId`): bottom-up totals, largest-first order, per-extension stats, growing a folder at a time during a scan, remove/graft for deletes and rescans |
+| `src/scan/walk.rs` | Parallel `std::fs` walker (rayon), which reports each folder as soon as it has read it |
+| `src/scan/assemble.rs` | Builds the tree from what a running scan reports, placing several drives side by side. The window uses it to show a scan while it runs |
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into the tree. |
 | `src/treemap/` | Squarified layout and van Wijk cushion shading into an RGBA buffer |
 | `src/gui/` | eframe app; the treemap is rendered on a background thread and uploaded as a texture |

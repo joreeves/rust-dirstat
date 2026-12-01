@@ -6,6 +6,23 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Scans show their results while they run. As soon as the first folder has been read, the
+  tree, the file types and the treemap appear and keep growing until the scan is done:
+  - You can already select, expand, zoom and open things. Deleting and rescanning a folder
+    wait until the scan has finished.
+  - Folders the scan hasn't read yet are shown dimmed.
+  - Progress and **Cancel** stay on screen above the tree.
+
+  This applies to scans that walk the folders. An MFT scan reads the whole file table before
+  it knows any folder's contents, so it still shows a progress bar (and takes seconds).
+
+### Fixed
+
+- A folder rescan or a delete that finishes after you started a new scan no longer changes
+  the new scan's results.
+
 ## [0.5.1] - 2026-11-30
 
 ### Fixed

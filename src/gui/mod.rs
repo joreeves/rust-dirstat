@@ -20,9 +20,9 @@ use eframe::egui::{self, Button, Color32, ProgressBar, RichText};
 use self::actions::{Action, ExportFormat};
 use self::treemap_view::Source;
 use crate::diff::{self, Diff, Side};
-use crate::model::{NodeId, ScanNode, Tree};
+use crate::model::{NodeId, Tree};
 use crate::platform::{self, DriveInfo};
-use crate::scan::{self, Cancelled, Method, Progress};
+use crate::scan::{self, Assembly, Cancelled, Method, Progress};
 use crate::update;
 use crate::util::{format_count, format_size};
 
@@ -118,16 +118,41 @@ fn paths_label(paths: &[PathBuf]) -> String {
     paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" + ")
 }
 
+/// Longest the window spends per frame adding what a running scan has found to the tree.
+const GROW_BUDGET: Duration = Duration::from_millis(8);
+/// While a scan runs, the treemap is redrawn at most this often. The thread that draws it
+/// reads the tree, which can't grow meanwhile, so slow drawing makes it rarer still.
+const LIVE_TREEMAP_INTERVAL: Duration = Duration::from_millis(400);
+/// While a scan runs, the file types are put back in order of size at most this often. That
+/// goes over every file, so a big tree makes it rarer still.
+const LIVE_TYPES_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the scan thread sends the window.
+enum ScanMessage {
+    Found(scan::Event),
+    Finished(anyhow::Result<()>),
+}
+
+/// A running scan. Its tree is already on screen, in [`App::loaded`], and grows as the scan
+/// reports what it finds.
 struct ScanJob {
     paths: Vec<PathBuf>,
     progress: Arc<Progress>,
-    rx: Receiver<anyhow::Result<Tree>>,
+    rx: Receiver<ScanMessage>,
+    assembly: Assembly,
     started: Instant,
+    /// The tree has grown since the treemap was last redrawn.
+    treemap_stale: bool,
+    redraw_treemap_at: Instant,
+    /// Since when the tree couldn't grow because the treemap was being drawn from it.
+    blocked_since: Option<Instant>,
+    sort_types_at: Instant,
 }
 
 enum JobResult {
-    Rescanned { node: NodeId, result: Result<ScanNode, Cancelled> },
-    Deleted { node: NodeId, path: PathBuf, result: Result<(), String> },
+    /// `epoch` is [`App::epoch`] when the job started: the tree `node` belongs to.
+    Rescanned { epoch: u64, node: NodeId, result: Result<Box<Tree>, Cancelled> },
+    Deleted { epoch: u64, node: NodeId, path: PathBuf, result: Result<(), String> },
     Exported { path: PathBuf, result: Result<(), String> },
 }
 
@@ -144,6 +169,8 @@ pub(crate) struct View {
     pub highlight_ext: Option<u32>,
     /// Width the tree table currently needs (depends on its column widths).
     pub tree_min_width: f32,
+    /// The tree is still being scanned, so nothing in it can be deleted or rescanned yet.
+    pub scanning: bool,
 }
 
 impl View {
@@ -157,6 +184,7 @@ impl View {
             zoom: tree.root(),
             highlight_ext: None,
             tree_min_width: tree_view::MIN_WIDTH,
+            scanning: false,
         }
     }
 
@@ -184,6 +212,11 @@ impl View {
         self.selected = Some(id);
         self.scroll_to_selected = true;
         self.rows_dirty = true;
+    }
+
+    /// Follows the highlighted file type to its new place after [`Tree::sort_exts`].
+    fn remap_exts(&mut self, remap: &[u32]) {
+        self.highlight_ext = self.highlight_ext.and_then(|ext| remap.get(ext as usize).copied());
     }
 
     /// Drops references to nodes that are no longer part of the tree.
@@ -270,6 +303,8 @@ pub struct App {
     compared: Option<Compared>,
     compare_dialog: Option<CompareDialog>,
     treemap: treemap_view::TreemapView,
+    /// Counts the trees shown so far, so a job's result is never applied to a later tree.
+    epoch: u64,
     jobs_tx: Sender<JobResult>,
     jobs_rx: Receiver<JobResult>,
     jobs_running: usize,
@@ -308,6 +343,7 @@ impl App {
             compared: None,
             compare_dialog: None,
             treemap: treemap_view::TreemapView::default(),
+            epoch: 0,
             jobs_tx,
             jobs_rx,
             jobs_running: 0,
@@ -391,23 +427,145 @@ impl App {
         if self.busy() || paths.is_empty() {
             return;
         }
-        // Free the old tree before building a new one.
-        self.loaded = None;
-        self.compared = None;
-        self.treemap.reset();
-        self.confirm_delete = None;
         let progress = Arc::new(Progress::new());
         let (tx, rx) = mpsc::channel();
         let (thread_progress, thread_paths, method, ctx2) = (progress.clone(), paths.clone(), self.method, ctx.clone());
         std::thread::Builder::new()
             .name("scan".into())
             .spawn(move || {
-                let result = scan::scan_many(&thread_paths, method, &thread_progress);
-                let _ = tx.send(result);
+                let found = |event| {
+                    let _ = tx.send(ScanMessage::Found(event));
+                };
+                let result = scan::scan_events(&thread_paths, method, &thread_progress, &found);
+                let _ = tx.send(ScanMessage::Finished(result));
                 ctx2.request_repaint();
             })
             .expect("failed to spawn scan thread");
-        self.scan = Some(ScanJob { paths, progress, rx, started: Instant::now() });
+        self.show_scan(paths, progress, rx);
+    }
+
+    /// Puts a scan on screen: a tree that starts out empty and grows from what `rx` delivers.
+    fn show_scan(&mut self, paths: Vec<PathBuf>, progress: Arc<Progress>, rx: Receiver<ScanMessage>) {
+        // Free the old tree before building a new one.
+        self.loaded = None;
+        self.compared = None;
+        self.treemap.reset();
+        self.confirm_delete = None;
+        self.epoch += 1;
+        let (tree, assembly) = Assembly::new(&paths);
+        let mut view = View::new(&tree);
+        view.scanning = true;
+        self.loaded = Some(Loaded { tree: Arc::new(tree), view, targets: paths.clone() });
+        let now = Instant::now();
+        self.scan = Some(ScanJob {
+            paths,
+            progress,
+            rx,
+            assembly,
+            started: now,
+            treemap_stale: false,
+            redraw_treemap_at: now,
+            blocked_since: None,
+            sort_types_at: now,
+        });
+    }
+
+    /// Adds what the running scan has found since the last frame to the tree on screen. Once
+    /// the scan has ended, completes the tree, or takes it away again if the scan failed.
+    fn poll_scan(&mut self) {
+        let Some(job) = &mut self.scan else { return };
+        let Some(loaded) = &mut self.loaded else {
+            self.scan = None;
+            return;
+        };
+        let mut outcome = None;
+        if job.progress.is_cancelled() {
+            // The tree is about to be thrown away, so what was found for it is dropped unread.
+            loop {
+                match job.rx.try_recv() {
+                    Ok(ScanMessage::Found(_)) => {}
+                    Ok(ScanMessage::Finished(_)) | Err(TryRecvError::Disconnected) => {
+                        outcome = Some(Err(Cancelled.into()));
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        } else {
+            let now = Instant::now();
+            // The thread that draws the treemap reads the tree: wait until it has finished.
+            let Some(tree) = Arc::get_mut(&mut loaded.tree) else {
+                job.blocked_since.get_or_insert(now);
+                return;
+            };
+            if let Some(since) = job.blocked_since.take() {
+                // Then leave the tree free to grow for three times as long as that took.
+                job.redraw_treemap_at = now + (now.duration_since(since) * 3).max(LIVE_TREEMAP_INTERVAL);
+            }
+            let deadline = now + GROW_BUDGET;
+            let mut grew = false;
+            while outcome.is_none() {
+                match job.rx.try_recv() {
+                    Ok(ScanMessage::Found(event)) => {
+                        job.assembly.apply(tree, event);
+                        grew = true;
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                    Ok(ScanMessage::Finished(result)) => outcome = Some(result),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => outcome = Some(Err(anyhow::anyhow!("the scan stopped unexpectedly"))),
+                }
+            }
+            if grew {
+                job.assembly.settle(tree);
+                loaded.view.rows_dirty = true;
+                job.treemap_stale = true;
+            }
+            if outcome.is_none() {
+                if grew && now >= job.sort_types_at {
+                    let start = Instant::now();
+                    if let Some(remap) = tree.sort_exts() {
+                        loaded.view.remap_exts(&remap);
+                    }
+                    job.sort_types_at = Instant::now() + (start.elapsed() * 20).max(LIVE_TYPES_INTERVAL);
+                }
+                if job.treemap_stale && now >= job.redraw_treemap_at {
+                    self.treemap.invalidate();
+                    job.treemap_stale = false;
+                    job.redraw_treemap_at = now + LIVE_TREEMAP_INTERVAL;
+                }
+            }
+        }
+        let Some(outcome) = outcome else { return };
+        let Some(job) = self.scan.take() else { return };
+        match outcome {
+            Ok(()) => {
+                // Nothing else holds the tree: it was free to grow a moment ago.
+                let tree = Arc::make_mut(&mut loaded.tree);
+                if let Some(remap) = tree.sort_exts() {
+                    loaded.view.remap_exts(&remap);
+                }
+                job.assembly.finish(tree);
+                // If only one of several locations could be scanned, it is the root now.
+                loaded.view.expanded.insert(tree.root());
+                loaded.view.validate(tree);
+                loaded.view.scanning = false;
+                self.treemap.invalidate();
+                let text = scanned_message(tree);
+                self.info(text);
+            }
+            Err(e) => {
+                self.loaded = None;
+                self.treemap.reset();
+                if e.is::<Cancelled>() {
+                    self.info("Scan cancelled");
+                } else {
+                    self.error(format!("Scan of {} failed: {e:#}", paths_label(&job.paths)));
+                }
+            }
+        }
     }
 
     /// Scans both locations in the background and compares them.
@@ -420,6 +578,7 @@ impl App {
         self.treemap.reset();
         self.confirm_delete = None;
         self.compare_dialog = None;
+        self.epoch += 1;
         let progress = [Arc::new(Progress::new()), Arc::new(Progress::new())];
         let matching = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -482,18 +641,11 @@ impl App {
         self.compare_dialog = Some(CompareDialog { left, right });
     }
 
+    /// Shows a finished tree.
+    #[cfg(test)]
     fn set_tree(&mut self, tree: Tree, targets: Vec<PathBuf>) {
-        let root = tree.node(tree.root());
-        let mut text = format!(
-            "Scanned {} files ({}) in {:.1} s using {}",
-            format_count(root.files),
-            format_size(root.size),
-            tree.info.elapsed.as_secs_f64(),
-            tree.info.method
-        );
-        if let Some(note) = &tree.info.note {
-            text.push_str(&format!(" — {note}"));
-        }
+        let text = scanned_message(&tree);
+        self.epoch += 1;
         self.loaded = Some(Loaded { view: View::new(&tree), tree: Arc::new(tree), targets });
         self.treemap.reset();
         self.info(text);
@@ -518,23 +670,7 @@ impl App {
                 }
             }
         }
-        if let Some(job) = &self.scan {
-            match job.rx.try_recv() {
-                Ok(result) => {
-                    let job = self.scan.take().expect("scan job present");
-                    match result {
-                        Ok(tree) => self.set_tree(tree, job.paths),
-                        Err(e) if e.is::<Cancelled>() => self.info("Scan cancelled"),
-                        Err(e) => self.error(format!("Scan of {} failed: {e:#}", paths_label(&job.paths))),
-                    }
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.scan = None;
-                    self.error("The scan stopped unexpectedly");
-                }
-            }
-        }
+        self.poll_scan();
         if let Some(job) = &self.compare_job {
             match job.rx.try_recv() {
                 Ok(result) => {
@@ -573,8 +709,8 @@ impl App {
             JobResult::Exported { path, result: Ok(()) } => self.info(format!("Exported to {}", path.display())),
             JobResult::Exported { path, result: Err(e) } => self.error(format!("Export to {} failed: {e}", path.display())),
             JobResult::Deleted { path, result: Err(e), .. } => self.error(format!("Could not delete {}: {e}", path.display())),
-            JobResult::Deleted { node, path, result: Ok(()) } => {
-                if let Some(l) = &mut self.loaded {
+            JobResult::Deleted { epoch, node, path, result: Ok(()) } => {
+                if let Some(l) = self.loaded.as_mut().filter(|_| epoch == self.epoch) {
                     let tree = Arc::make_mut(&mut l.tree);
                     if tree.is_reachable(node) {
                         let parent = tree.node(node).parent;
@@ -589,11 +725,11 @@ impl App {
                 self.info(format!("Moved {} to the Recycle Bin", path.display()));
             }
             JobResult::Rescanned { result: Err(_), .. } => self.info("Rescan cancelled"),
-            JobResult::Rescanned { node, result: Ok(scan) } => {
-                if let Some(l) = &mut self.loaded {
+            JobResult::Rescanned { epoch, node, result: Ok(scan) } => {
+                if let Some(l) = self.loaded.as_mut().filter(|_| epoch == self.epoch) {
                     let tree = Arc::make_mut(&mut l.tree);
                     if tree.is_reachable(node) {
-                        tree.graft(node, scan);
+                        tree.graft(node, &scan);
                         l.view.validate(tree);
                         self.treemap.invalidate();
                         let path = tree.path_of(node).map(|p| p.display().to_string()).unwrap_or_default();
@@ -676,16 +812,20 @@ impl App {
                     self.info(format!("Copied {}", p.display()));
                 }
             }
+            Action::AskDelete(_) | Action::Delete(_) | Action::Rescan(_) if self.scan.is_some() => {
+                self.info("Deleting and rescanning have to wait until the scan has finished");
+            }
             Action::AskDelete(id) => self.confirm_delete = Some(id),
             Action::Delete(id) => {
                 if let Some(path) = self.node_path(id) {
                     let tx = self.jobs_tx.clone();
                     let ctx2 = ctx.clone();
+                    let epoch = self.epoch;
                     self.jobs_running += 1;
                     self.info(format!("Moving {} to the Recycle Bin…", path.display()));
                     std::thread::spawn(move || {
                         let result = trash::delete(&path).map_err(|e| e.to_string());
-                        let _ = tx.send(JobResult::Deleted { node: id, path, result });
+                        let _ = tx.send(JobResult::Deleted { epoch, node: id, path, result });
                         ctx2.request_repaint();
                     });
                 }
@@ -694,11 +834,12 @@ impl App {
                 if let Some(path) = self.node_path(id) {
                     let tx = self.jobs_tx.clone();
                     let ctx2 = ctx.clone();
+                    let epoch = self.epoch;
                     self.jobs_running += 1;
                     self.info(format!("Rescanning {}…", path.display()));
                     std::thread::spawn(move || {
-                        let result = scan::walk::walk(&path, &Progress::new());
-                        let _ = tx.send(JobResult::Rescanned { node: id, result });
+                        let result = scan::walk_folder(&path, &Progress::new()).map(Box::new);
+                        let _ = tx.send(JobResult::Rescanned { epoch, node: id, result });
                         ctx2.request_repaint();
                     });
                 }
@@ -850,11 +991,11 @@ impl App {
                 actions.push(Action::RescanAll);
             }
             let can_go_up = current.is_some_and(|(t, v)| v.selected.is_some_and(|s| t.node(s).parent.is_some()));
-            if ui.add_enabled(ready && can_go_up, Button::new("⬆ Up")).on_hover_text("Select the parent folder").clicked() {
+            if ui.add_enabled(can_go_up, Button::new("⬆ Up")).on_hover_text("Select the parent folder").clicked() {
                 actions.push(Action::SelectParent);
             }
             let zoomed = current.is_some_and(|(t, v)| v.zoom != t.root());
-            if ui.add_enabled(ready && zoomed, Button::new("🔍 Zoom out")).on_hover_text("Show the parent folder in the treemap").clicked() {
+            if ui.add_enabled(zoomed, Button::new("🔍 Zoom out")).on_hover_text("Show the parent folder in the treemap").clicked() {
                 actions.push(Action::ZoomOut);
             }
             ui.add_enabled_ui(ready, |ui| {
@@ -940,14 +1081,12 @@ impl App {
             if let Some(l) = &self.loaded {
                 let t = &l.tree;
                 let root = t.node(t.root());
-                ui.label(format!(
-                    "{}  •  {} files  •  {} folders  •  {} in {:.1} s",
-                    format_size(root.size),
-                    format_count(root.files),
-                    format_count(root.dirs),
-                    t.info.method,
-                    t.info.elapsed.as_secs_f64()
-                ));
+                let totals = format!("{}  •  {} files  •  {} folders", format_size(root.size), format_count(root.files), format_count(root.dirs));
+                if l.view.scanning {
+                    ui.label(format!("{totals}  •  so far"));
+                } else {
+                    ui.label(format!("{totals}  •  {} in {:.1} s", t.info.method, t.info.elapsed.as_secs_f64()));
+                }
                 if t.info.unreadable > 0 {
                     ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(t.info.unreadable))).color(Color32::from_rgb(230, 160, 40)));
                 }
@@ -1177,6 +1316,22 @@ impl App {
     }
 }
 
+/// The status message for a scan that has just finished.
+fn scanned_message(tree: &Tree) -> String {
+    let root = tree.node(tree.root());
+    let mut text = format!(
+        "Scanned {} files ({}) in {:.1} s using {}",
+        format_count(root.files),
+        format_size(root.size),
+        tree.info.elapsed.as_secs_f64(),
+        tree.info.method
+    );
+    if let Some(note) = &tree.info.note {
+        text.push_str(&format!(" — {note}"));
+    }
+    text
+}
+
 fn apply_view_action(tree: &Tree, view: &mut View, action: Action) {
     match action {
         Action::Select { id, reveal } => {
@@ -1234,14 +1389,22 @@ impl eframe::App for App {
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, &mut actions));
 
-        if let Some(job) = &self.scan {
-            egui::CentralPanel::default().show(ui, |ui| scanning_ui(ui, job, &mut actions));
-            // About 60 fps for the spinner and counters (frames aren't paced by vsync).
+        if self.busy() {
+            // About 60 fps for the spinner, the counters and the growing tree (frames aren't
+            // paced by vsync).
             ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        // A scan's tree is shown as soon as there is something in it. Until then (and all
+        // through an MFT scan, which has nothing to show before it is done) there's only progress.
+        let nothing_yet = self.loaded.as_ref().is_none_or(|l| l.tree.node(l.tree.root()).children.is_empty());
+        if let Some(job) = self.scan.as_ref().filter(|_| nothing_yet) {
+            egui::CentralPanel::default().show(ui, |ui| scanning_ui(ui, job, &mut actions));
         } else if let Some(job) = &self.compare_job {
             egui::CentralPanel::default().show(ui, |ui| comparing_ui(ui, job, &mut actions));
-            ctx.request_repaint_after(Duration::from_millis(16));
         } else if let Some(loaded) = &mut self.loaded {
+            if let Some(job) = &self.scan {
+                egui::Panel::top("scan-progress").show(ui, |ui| scan_strip(ui, job, &mut actions));
+            }
             let tree = loaded.tree.clone();
             let source = Source::Scan(tree.clone());
             let height = ui.available_height();
@@ -1355,11 +1518,36 @@ fn comparing_ui(ui: &mut egui::Ui, job: &CompareJob, actions: &mut Vec<Action>) 
         }
         ui.label(format!("{:.1} s", job.started.elapsed().as_secs_f64()));
         ui.add_space(12.0);
-        let cancelling = job.progress[0].is_cancelled();
-        if ui.add_enabled(!cancelling, Button::new(if cancelling { "Cancelling…" } else { "Cancel" })).clicked() {
-            actions.push(Action::CancelScan);
+        cancel_button(ui, &job.progress[0], actions);
+    });
+}
+
+fn cancel_button(ui: &mut egui::Ui, progress: &Progress, actions: &mut Vec<Action>) {
+    let cancelling = progress.is_cancelled();
+    if ui.add_enabled(!cancelling, Button::new(if cancelling { "Cancelling…" } else { "Cancel" })).clicked() {
+        actions.push(Action::CancelScan);
+    }
+}
+
+/// Progress of a scan whose tree is already on screen below, with one line saying where the
+/// scan is. The totals so far are in the status bar.
+fn scan_strip(ui: &mut egui::Ui, job: &ScanJob, actions: &mut Vec<Action>) {
+    let p = &job.progress;
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        spinner(ui);
+        ui.strong(format!("Scanning {}", paths_label(&job.paths)));
+        ui.label(format!("{:.1} s", job.started.elapsed().as_secs_f64()));
+        cancel_button(ui, p, actions);
+        let (done, total) = (p.records_done.load(Ordering::Relaxed), p.records_total.load(Ordering::Relaxed));
+        if done < total {
+            let text = format!("MFT records {} / {}", format_count(done), format_count(total));
+            ui.add(ProgressBar::new(done as f32 / total as f32).desired_width(300.0).text(text));
         }
     });
+    // Always one line, so the views below don't move as the text changes.
+    ui.add(egui::Label::new(RichText::new(p.current()).weak()).truncate());
+    ui.add_space(2.0);
 }
 
 fn scanning_ui(ui: &mut egui::Ui, job: &ScanJob, actions: &mut Vec<Action>) {
@@ -1376,9 +1564,6 @@ fn scanning_ui(ui: &mut egui::Ui, job: &ScanJob, actions: &mut Vec<Action>) {
         ui.label(RichText::new(p.current()).weak());
         ui.label(format!("{:.1} s", job.started.elapsed().as_secs_f64()));
         ui.add_space(12.0);
-        let cancelling = p.is_cancelled();
-        if ui.add_enabled(!cancelling, Button::new(if cancelling { "Cancelling…" } else { "Cancel" })).clicked() {
-            actions.push(Action::CancelScan);
-        }
+        cancel_button(ui, p, actions);
     });
 }

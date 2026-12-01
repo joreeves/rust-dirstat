@@ -56,13 +56,14 @@ pub enum Action {
     CopyPathIn(NodeId, Side),
 }
 
-/// Items of the right-click menu for a node (used by the tree table and the treemap).
-pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, actions: &mut Vec<Action>) {
+/// Items of the right-click menu for a node (used by the tree table and the treemap). While
+/// the tree is still `scanning`, nothing in it can be rescanned or deleted.
+pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, actions: &mut Vec<Action>) {
     let node = tree.node(id);
     let path = tree.path_of(id).filter(|_| !node.is_synthetic());
     let has_path = path.is_some();
     // Never offer to delete a drive root (the children of a multi-drive view).
-    let deletable = path.as_ref().is_some_and(|p| p.parent().is_some()) && id != tree.root();
+    let deletable = path.as_ref().is_some_and(|p| p.parent().is_some()) && id != tree.root() && !scanning;
     let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
         if ui.add_enabled(enabled, Button::new(label)).clicked() {
             actions.push(action);
@@ -76,7 +77,7 @@ pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, actions: &mut Ve
     item(ui, true, "Select in tree", Action::Select { id, reveal: true });
     if node.is_dir() {
         item(ui, node.size > 0, "Zoom treemap here", Action::Zoom(id));
-        item(ui, has_path, "Rescan this folder", Action::Rescan(id));
+        item(ui, has_path && !scanning, "Rescan this folder", Action::Rescan(id));
     }
     ui.separator();
     item(ui, deletable, "Move to Recycle Bin…", Action::AskDelete(id));
