@@ -1,15 +1,20 @@
 //! Scanning entry point: chooses between the raw NTFS MFT reader and the directory walker.
+//!
+//! [`scan`] and [`scan_many`] return the finished tree. [`scan_events`] reports what it finds
+//! while it runs, for a caller that shows the tree as it grows (see [`Assembly`]).
 
+mod assemble;
 pub mod mft;
 pub mod walk;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
-use crate::model::Tree;
+pub use self::assemble::{Assembly, Event, Feed, LISTING_CHUNK, Listing};
+use crate::model::{ScanInfo, Tree};
 
 /// Which scanner to use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -97,63 +102,109 @@ impl std::error::Error for Cancelled {}
 /// Scans `path` with the requested method. With [`Method::Auto`], MFT failures (other than
 /// cancellation) fall back to the walker and the reason is recorded in `tree.info.note`.
 pub fn scan(path: &Path, method: Method, progress: &Progress) -> anyhow::Result<Tree> {
+    scan_many(&[path.to_path_buf()], method, progress)
+}
+
+/// Scans several locations (e.g. drives) one after another and combines them under a virtual
+/// root. A single path is scanned on its own. Locations that fail are skipped and noted, unless
+/// all of them fail; cancelling stops everything.
+pub fn scan_many(paths: &[PathBuf], method: Method, progress: &Progress) -> anyhow::Result<Tree> {
+    collect(paths, |feed| scan_into(paths, method, progress, feed))
+}
+
+/// Like [`scan_many`], but instead of returning the tree it sends `sink` what it finds while it
+/// runs. An [`Assembly`] for the same `paths` turns those events into the tree: feed it every
+/// event, then call [`Assembly::finish`] if this returns `Ok`.
+pub fn scan_events(
+    paths: &[PathBuf],
+    method: Method,
+    progress: &Progress,
+    sink: &(dyn Fn(Event) + Sync),
+) -> anyhow::Result<()> {
+    scan_into(paths, method, progress, &Feed::new(sink, paths.len()))
+}
+
+/// Walks the single folder `path` into a tree of its own, without checking first that it
+/// exists: a folder that can't be read gives an empty, unreadable tree. Used to rescan a folder.
+pub fn walk_folder(path: &Path, progress: &Progress) -> Result<Tree, Cancelled> {
+    collect(&[path.to_path_buf()], |feed| {
+        walk::walk(path, 0, progress, feed)?;
+        feed.send(Event::Done { part: 0, info: ScanInfo { method: "walk", ..Default::default() } });
+        Ok(())
+    })
+}
+
+/// Runs `report` and assembles the events it sends into the finished tree.
+fn collect<E>(paths: &[PathBuf], report: impl FnOnce(&Feed) -> Result<(), E>) -> Result<Tree, E> {
+    let state = Mutex::new(Assembly::new(paths));
+    let sink = |event| {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tree, assembly) = &mut *state;
+        assembly.apply(tree, event);
+    };
+    report(&Feed::new(&sink, paths.len()))?;
+    let (mut tree, assembly) = state.into_inner().unwrap_or_else(PoisonError::into_inner);
+    assembly.finish(&mut tree);
+    Ok(tree)
+}
+
+fn scan_into(paths: &[PathBuf], method: Method, progress: &Progress, feed: &Feed) -> anyhow::Result<()> {
+    if paths.is_empty() {
+        anyhow::bail!("nothing to scan");
+    }
+    let mut skipped = Vec::new();
+    for (part, path) in paths.iter().enumerate() {
+        match scan_part(part, path, method, progress, feed) {
+            Ok(()) => {}
+            Err(e) if paths.len() == 1 || e.is::<Cancelled>() => return Err(e),
+            Err(e) => {
+                let reason = format!("{} skipped: {e:#}", path.display());
+                feed.send(Event::Skipped(reason.clone()));
+                skipped.push(reason);
+            }
+        }
+    }
+    if skipped.len() == paths.len() {
+        anyhow::bail!("{}", skipped.join("; "));
+    }
+    Ok(())
+}
+
+/// Scans one location and reports it to `feed` as location number `part`.
+fn scan_part(part: usize, path: &Path, method: Method, progress: &Progress, feed: &Feed) -> anyhow::Result<()> {
     let start = Instant::now();
     let path = &normalize_root(path);
     if !path.is_dir() {
         anyhow::bail!("{} is not a directory", path.display());
     }
-    let mut tree = match method {
-        Method::Walk => walk::scan(path, progress)?,
-        Method::Mft => mft::scan(path, progress).map_err(|e| match e {
-            mft::MftError::Cancelled => anyhow::Error::new(Cancelled),
-            other => anyhow::anyhow!("MFT scan failed: {other}"),
-        })?,
+    let walk = |note: Option<String>| -> Result<ScanInfo, Cancelled> {
+        walk::walk(path, part, progress, feed)?;
+        Ok(ScanInfo { method: "walk", note, ..Default::default() })
+    };
+    let mut info = match method {
+        Method::Walk => walk(None)?,
+        Method::Mft => {
+            let tree = mft::scan(path, progress).map_err(|e| match e {
+                mft::MftError::Cancelled => anyhow::Error::new(Cancelled),
+                other => anyhow::anyhow!("MFT scan failed: {other}"),
+            })?;
+            feed.whole(part, tree)
+        }
         Method::Auto => {
             let saved = progress.counters();
             match mft::scan(path, progress) {
-                Ok(tree) => tree,
+                Ok(tree) => feed.whole(part, tree),
                 Err(err) if !err.should_fallback() => return Err(Cancelled.into()),
                 Err(err) => {
                     progress.restore_counters(saved);
-                    let mut tree = walk::scan(path, progress)?;
-                    tree.info.note = Some(format!("MFT unavailable: {err}"));
-                    tree
+                    walk(Some(format!("MFT unavailable: {err}")))?
                 }
             }
         }
     };
-    tree.info.elapsed = start.elapsed();
-    Ok(tree)
-}
-
-/// Scans several locations (e.g. drives) one after another and combines them under a virtual
-/// root. A single path gives the same result as [`scan`]. Locations that fail are skipped and
-/// noted, unless all of them fail; cancelling stops everything.
-pub fn scan_many(paths: &[PathBuf], method: Method, progress: &Progress) -> anyhow::Result<Tree> {
-    match paths {
-        [] => anyhow::bail!("nothing to scan"),
-        [one] => return scan(one, method, progress),
-        _ => {}
-    }
-    let mut parts = Vec::new();
-    let mut skipped = Vec::new();
-    for path in paths {
-        match scan(path, method, progress) {
-            Ok(tree) => parts.push(tree),
-            Err(e) if e.is::<Cancelled>() => return Err(e),
-            Err(e) => skipped.push(format!("{} skipped: {e:#}", path.display())),
-        }
-    }
-    if parts.is_empty() {
-        anyhow::bail!("{}", skipped.join("; "));
-    }
-    let mut tree = if parts.len() == 1 { parts.remove(0) } else { Tree::combine(parts) };
-    if !skipped.is_empty() {
-        let mut notes: Vec<String> = tree.info.note.take().into_iter().collect();
-        notes.extend(skipped);
-        tree.info.note = Some(notes.join("; "));
-    }
-    Ok(tree)
+    info.elapsed = start.elapsed();
+    feed.send(Event::Done { part, info });
+    Ok(())
 }
 
 /// Absolute, canonical form of a scan root as users expect to see it (no `\\?\` prefix).

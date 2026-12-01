@@ -4,62 +4,61 @@
 //! directory costs one enumeration and no per-file system calls.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use rayon::prelude::*;
 
-use super::{Cancelled, Progress};
-use crate::model::{ScanNode, Tree, flags};
+use super::{Cancelled, Event, Feed, LISTING_CHUNK, Listing, Progress};
+use crate::model::{Entry, flags};
 
-/// Walks `root` and returns a finalized tree.
-pub fn scan(root: &Path, progress: &Progress) -> Result<Tree, Cancelled> {
-    let node = walk(root, progress)?;
-    let mut tree = Tree::from_scan(root, node);
-    tree.info.method = "walk";
-    tree.info.unreadable = count_unreadable(&tree);
-    Ok(tree)
+/// Walks `root` as location number `part`, sending each folder's contents to `feed` as soon
+/// as it has been read.
+pub fn walk(root: &Path, part: usize, progress: &Progress, feed: &Feed) -> Result<(), Cancelled> {
+    let key = feed.root(part, root);
+    walk_dir(root, key, progress, feed);
+    if progress.is_cancelled() { Err(Cancelled) } else { Ok(()) }
 }
 
-/// Walks `root` into an owned [`ScanNode`] tree (used for full scans and for rescans of a
-/// single folder).
-pub fn walk(root: &Path, progress: &Progress) -> Result<ScanNode, Cancelled> {
-    let name = root.display().to_string();
-    let node = walk_dir(root, name, progress);
-    if progress.is_cancelled() { Err(Cancelled) } else { Ok(node) }
-}
-
-fn walk_dir(path: &Path, name: String, progress: &Progress) -> ScanNode {
-    let mut node = ScanNode { name, size: 0, flags: flags::DIR, children: Vec::new() };
+fn walk_dir(path: &Path, key: u32, progress: &Progress, feed: &Feed) {
     if progress.is_cancelled() {
-        return node;
+        return;
     }
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(_) => {
-            node.flags |= flags::UNREADABLE;
-            return node;
-        }
+    // Sends the entries read so far. `new_subdirs` are the paths of the folders among them:
+    // each gets its key and joins `subdirs`.
+    let send = |entries: Vec<Entry>, unreadable: bool, new_subdirs: &mut Vec<PathBuf>, subdirs: &mut Vec<(PathBuf, u32)>| {
+        let first_subdir = feed.reserve_keys(new_subdirs.len());
+        subdirs.extend(new_subdirs.drain(..).zip(first_subdir..));
+        feed.send(Event::Listing(Listing { dir: key, first_subdir, unreadable, entries }));
     };
-
-    let mut subdirs = Vec::new();
+    let (mut entries_read, mut unreadable) = (Vec::new(), false);
+    let (mut new_subdirs, mut subdirs) = (Vec::new(), Vec::new());
     let (mut files, mut bytes) = (0u64, 0u64);
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let Ok(file_type) = entry.file_type() else { continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if file_type.is_symlink() {
-            // On Windows this is true for every name-surrogate reparse point (symlinks,
-            // junctions, mount points). Never follow them: they would double count or loop.
-            node.children.push(ScanNode { name, size: 0, flags: flags::LINK, children: Vec::new() });
-        } else if file_type.is_dir() {
-            subdirs.push((entry.path(), name));
-        } else {
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            files += 1;
-            bytes += size;
-            node.children.push(ScanNode { name, size, flags: 0, children: Vec::new() });
+    match fs::read_dir(path) {
+        Ok(dir) => {
+            for entry in dir {
+                let Ok(entry) = entry else { continue };
+                let Ok(file_type) = entry.file_type() else { continue };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if file_type.is_symlink() {
+                    // On Windows this is true for every name-surrogate reparse point (symlinks,
+                    // junctions, mount points). Never follow them: they would double count or loop.
+                    entries_read.push(Entry { name, size: 0, flags: flags::LINK });
+                } else if file_type.is_dir() {
+                    new_subdirs.push(entry.path());
+                    entries_read.push(Entry { name, size: 0, flags: flags::DIR });
+                } else {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    files += 1;
+                    bytes += size;
+                    entries_read.push(Entry { name, size, flags: 0 });
+                }
+                if entries_read.len() == LISTING_CHUNK {
+                    send(std::mem::take(&mut entries_read), false, &mut new_subdirs, &mut subdirs);
+                }
+            }
         }
+        Err(_) => unreadable = true,
     }
     progress.files.fetch_add(files, Ordering::Relaxed);
     progress.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -68,12 +67,8 @@ fn walk_dir(path: &Path, name: String, progress: &Progress) -> ScanNode {
         progress.set_current(path.display().to_string());
     }
 
-    let sub: Vec<ScanNode> =
-        subdirs.into_par_iter().map(|(p, n)| walk_dir(&p, n, progress)).collect();
-    node.children.extend(sub);
-    node
-}
-
-fn count_unreadable(tree: &Tree) -> u64 {
-    tree.preorder(tree.root(), None).filter(|&(id, _)| tree.node(id).is_unreadable()).count() as u64
+    // The last part goes out even if it is empty: it says the folder has been read. And all
+    // of the folder goes out before anything inside its subfolders does.
+    send(entries_read, unreadable, &mut new_subdirs, &mut subdirs);
+    subdirs.into_par_iter().for_each(|(p, key)| walk_dir(&p, key, progress, feed));
 }

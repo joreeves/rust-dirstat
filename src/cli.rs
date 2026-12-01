@@ -108,22 +108,23 @@ fn print_children(tree: &Tree, dir: NodeId, level: usize, opts: &ReportOptions, 
     Ok(())
 }
 
-/// The `n` largest files in the tree, largest first.
+/// The `n` largest files in the tree, largest first. Files of the same size come in the order
+/// the tree lists them, whatever order the scan found them in.
 pub fn largest_files(tree: &Tree, n: usize) -> Vec<NodeId> {
-    let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::with_capacity(n + 1);
-    for (id, _) in tree.preorder(tree.root(), None) {
+    let mut heap: BinaryHeap<Reverse<(u64, Reverse<usize>, NodeId)>> = BinaryHeap::with_capacity(n + 1);
+    for (position, (id, _)) in tree.preorder(tree.root(), None).enumerate() {
         let node = tree.node(id);
         if !node.is_file() {
             continue;
         }
-        heap.push(Reverse((node.size, id)));
+        heap.push(Reverse((node.size, Reverse(position), id)));
         if heap.len() > n {
             heap.pop();
         }
     }
-    let mut v: Vec<_> = heap.into_iter().map(|Reverse((s, id))| (s, id)).collect();
-    v.sort_by_key(|&(size, _)| Reverse(size));
-    v.into_iter().map(|(_, id)| id).collect()
+    let mut v: Vec<_> = heap.into_iter().map(|Reverse(found)| found).collect();
+    v.sort_by_key(|&found| Reverse(found));
+    v.into_iter().map(|(_, _, id)| id).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +274,29 @@ mod tests {
         assert!(text.contains(".iso"));
         let ids = largest_files(&t, 2);
         assert_eq!(ids.iter().map(|&i| &*t.node(i).name).collect::<Vec<_>>(), ["a.iso", "b.mp4"]);
+    }
+
+    #[test]
+    fn equal_sized_files_are_listed_in_tree_order() {
+        use crate::model::Entry;
+        let entry = |n: &str, size: u64, flags: u8| Entry { name: n.into(), size, flags };
+        // The same two folders, found in either order, as a parallel scan may find them.
+        let build = |first: &str, second: &str| {
+            let mut t = Tree::new("root");
+            let dirs = t.add_listing(t.root(), false, [entry(first, 0, flags::DIR), entry(second, 0, flags::DIR)]);
+            for i in 0..2 {
+                t.add_listing(NodeId(dirs.0 + i), false, [entry("same.bin", 500, 0), entry("small.txt", 1, 0)]);
+            }
+            t.settle();
+            t
+        };
+        let largest = |t: &Tree, n: usize| largest_files(t, n).iter().map(|&id| t.path_of(id).unwrap()).collect::<Vec<_>>();
+        let in_a = std::path::Path::new("root").join("a");
+        let in_b = std::path::Path::new("root").join("b");
+        for t in [build("a", "b"), build("b", "a")] {
+            assert_eq!(largest(&t, 3), [in_a.join("same.bin"), in_b.join("same.bin"), in_a.join("small.txt")]);
+            assert_eq!(largest(&t, 1), [in_a.join("same.bin")], "the cut-off is the same too");
+        }
     }
 
     #[test]

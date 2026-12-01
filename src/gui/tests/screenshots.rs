@@ -196,7 +196,7 @@ fn harness() -> Harness<'static, App> {
 
 fn load_demo(h: &mut Harness<'_, App>) -> Arc<Tree> {
     h.state_mut().set_tree(demo_tree(), vec![PathBuf::from("D:\\")]);
-    wait(h, "demo treemap", |app| app.loaded.is_some() && app.treemap.is_current());
+    wait(h, "demo treemap", scanned);
     h.state().loaded.as_ref().unwrap().tree.clone()
 }
 
@@ -254,6 +254,61 @@ fn demo_backup(src: &Tree) -> Tree {
     d.tree
 }
 
+/// Starts a scan of the demo drive and plays it up to a point where some folders have not been
+/// read yet. Keep the returned sender until the picture is taken: dropping it ends the scan.
+fn play_demo_scan(h: &mut Harness<'_, App>) -> mpsc::Sender<ScanMessage> {
+    let full = demo_tree();
+    let not_read_yet = [
+        "Backups",
+        "Games\\Starfall Odyssey\\Content",
+        "Music\\Library",
+        "Photos\\2023",
+        "Photos\\2024",
+        "Photos\\2025",
+        "Projects\\website\\node_modules",
+        "Videos\\Drone",
+        "Videos\\Recordings",
+        "Virtual Machines\\Windows Dev",
+    ];
+    let (tx, rx) = mpsc::channel();
+    let progress = Arc::new(Progress::new());
+    progress.set_current("D:\\Photos\\2023\\07");
+    h.state_mut().show_scan(vec![PathBuf::from("D:\\")], progress, rx);
+    let send = |event| tx.send(ScanMessage::Found(event)).unwrap();
+    send(scan::Event::Root { part: 0, path: "D:\\".into(), key: 0 });
+    let (mut next_key, mut size_so_far) = (1, 0);
+    let mut stack = vec![(full.root(), 0u32)];
+    while let Some((id, key)) = stack.pop() {
+        let path = full.path_of(id).unwrap();
+        let below_root = path.strip_prefix("D:\\").unwrap();
+        if not_read_yet.iter().any(|p| below_root == std::path::Path::new(p)) {
+            continue;
+        }
+        let first_subdir = next_key;
+        let mut entries = Vec::new();
+        for &c in &full.node(id).children {
+            let n = full.node(c);
+            if n.is_dir() {
+                stack.push((c, next_key));
+                next_key += 1;
+            } else {
+                size_so_far += n.size;
+            }
+            entries.push(crate::model::Entry { name: n.name.to_string(), size: n.size, flags: n.flags });
+        }
+        send(scan::Event::Listing(scan::Listing { dir: key, first_subdir, unreadable: false, entries }));
+    }
+    if let Some(job) = &mut h.state_mut().scan {
+        job.started = Instant::now().checked_sub(Duration::from_millis(7300)).unwrap_or(job.started);
+    }
+    wait(h, "the scan so far", |app| {
+        app.loaded.as_ref().is_some_and(|l| l.tree.node(l.tree.root()).size == size_so_far)
+            && app.scan.as_ref().is_some_and(|job| !job.treemap_stale)
+            && app.treemap.is_current()
+    });
+    tx
+}
+
 #[test]
 #[ignore]
 fn readme_screenshots() {
@@ -308,4 +363,15 @@ fn readme_screenshots() {
     let tree = &c.diff.tree;
     c.view.reveal(tree, photos);
     save(&mut h, "compare.png");
+
+    // Partway through a scan: the tree so far, with the folders that haven't been read yet
+    // still empty.
+    let mut h = harness();
+    h.state_mut().elevated = false;
+    let _scan = play_demo_scan(&mut h);
+    let loaded = h.state_mut().loaded.as_mut().unwrap();
+    let photos = find(&loaded.tree, &["Photos"]);
+    loaded.view.expanded.insert(photos);
+    loaded.view.rows_dirty = true;
+    save(&mut h, "scanning.png");
 }

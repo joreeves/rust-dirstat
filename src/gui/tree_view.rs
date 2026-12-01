@@ -91,9 +91,14 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                     if n.is_unreadable() {
                         text = text.color(Color32::from_rgb(230, 160, 40));
                     }
+                    if n.is_pending() {
+                        text = text.weak();
+                    }
                     let label = ui.label(text);
                     if n.is_unreadable() {
                         label.on_hover_text("This folder could not be read (access denied?)");
+                    } else if n.is_pending() {
+                        label.on_hover_text("The scan hasn't read this folder yet");
                     }
                 });
                 row.col(|ui| percent_bar(ui, tree, id, depth));
@@ -114,7 +119,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                 } else if response.clicked() || response.secondary_clicked() {
                     actions.push(Action::Select { id, reveal: false });
                 }
-                response.context_menu(|ui| context_menu(ui, tree, id, actions));
+                response.context_menu(|ui| context_menu(ui, tree, id, view.scanning, actions));
             });
         });
     view.tree_min_width = needed_width;

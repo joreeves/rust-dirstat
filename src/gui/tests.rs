@@ -42,7 +42,7 @@ fn start(root: &Path) -> Harness<'static, App> {
         // Emoji icons come from system fonts at runtime; the headless harness only has egui's.
         .allow_missing_glyphs()
         .build_eframe(move |cc| App::new(cc, vec![root], Method::Walk));
-    wait(&mut h, "scan and first treemap render", |app| app.loaded.is_some() && app.treemap.is_current());
+    wait(&mut h, "scan and first treemap render", scanned);
     h
 }
 
@@ -54,6 +54,11 @@ fn wait(h: &mut Harness<'_, App>, what: &str, cond: impl Fn(&App) -> bool) {
         std::thread::sleep(Duration::from_millis(5));
     }
     h.step();
+}
+
+/// A finished scan is on screen, treemap included.
+fn scanned(app: &App) -> bool {
+    app.scan.is_none() && app.loaded.is_some() && app.treemap.is_current()
 }
 
 fn tree(app: &App) -> &Tree {
@@ -98,7 +103,7 @@ fn render_layout() {
         .allow_missing_glyphs()
         .wgpu()
         .build_eframe(move |cc| App::new(cc, vec![root], Method::Walk));
-    wait(&mut h, "scan and first treemap render", |app| app.loaded.is_some() && app.treemap.is_current());
+    wait(&mut h, "scan and first treemap render", scanned);
     h.render().unwrap().save(out.join("layout-default.png")).unwrap();
     // Drag the File types panel edge to the left, then far to the right.
     let edge = h.get_by_label("File types").rect().left() - 9.0;
@@ -291,7 +296,7 @@ fn start_with_tree(t: Tree) -> Harness<'static, App> {
         .allow_missing_glyphs()
         .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
     h.state_mut().set_tree(t, vec![PathBuf::from("D:\\")]);
-    wait(&mut h, "treemap", |app| app.loaded.is_some() && app.treemap.is_current());
+    wait(&mut h, "treemap", scanned);
     h
 }
 
@@ -384,7 +389,7 @@ fn frame_cost() {
         .allow_missing_glyphs()
         .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
     h.state_mut().set_tree(big, vec![PathBuf::from("D:\\")]);
-    wait(&mut h, "treemap", |app| app.loaded.is_some() && app.treemap.is_current());
+    wait(&mut h, "treemap", scanned);
     // Expand the first folder so the table has 2,000+ rows.
     let first = tree(h.state()).node(tree(h.state()).root()).children[0];
     let view = &mut h.state_mut().loaded.as_mut().unwrap().view;
@@ -472,7 +477,7 @@ fn multiple_drives_can_be_ticked_and_scanned_together() {
     assert!(h.state().scan.is_none());
     h.get_by_label("Scan 2 selected drives").click();
     h.step();
-    wait(&mut h, "multi-drive scan", |app| app.loaded.is_some() && app.treemap.is_current());
+    wait(&mut h, "multi-drive scan", scanned);
 
     let app = h.state();
     let t = tree(app);
@@ -496,7 +501,7 @@ fn multiple_drives_can_be_ticked_and_scanned_together() {
     h.get_by_label("⟳ Rescan").click();
     h.step();
     assert!(h.state().scan.as_ref().is_some_and(|s| s.paths.len() == 2));
-    wait(&mut h, "multi-drive rescan", |app| app.loaded.is_some());
+    wait(&mut h, "multi-drive rescan", |app| app.scan.is_none() && app.loaded.is_some());
 }
 
 #[test]
@@ -521,7 +526,7 @@ fn drives_menu_stays_open_while_ticking() {
     h.get_by_label("Scan 2 selected drives").click();
     h.step();
     assert!(h.state().scan.as_ref().is_some_and(|s| s.paths.len() == 2));
-    wait(&mut h, "multi-drive scan from the menu", |app| app.loaded.is_some());
+    wait(&mut h, "multi-drive scan from the menu", |app| app.scan.is_none() && app.loaded.is_some());
 }
 
 #[test]
@@ -672,7 +677,8 @@ fn completed_delete_and_rescan_update_tree_and_treemap() {
 
     // A finished Recycle Bin job removes the node and re-renders.
     let path = tree(h.state()).path_of(big).unwrap();
-    h.state_mut().finish_job(JobResult::Deleted { node: big, path, result: Ok(()) });
+    let epoch = h.state().epoch;
+    h.state_mut().finish_job(JobResult::Deleted { epoch, node: big, path, result: Ok(()) });
     assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 400_000);
     assert!(!h.state().treemap.is_current());
     wait(&mut h, "re-render after delete", |app| app.treemap.is_current());
@@ -811,7 +817,7 @@ fn compare_two_folders_from_the_dialog() {
     h.run_steps(2);
     h.get_by_label("Scan 1 selected drive").click();
     h.step();
-    wait(&mut h, "single scan", |app| app.loaded.is_some());
+    wait(&mut h, "single scan", |app| app.scan.is_none() && app.loaded.is_some());
     assert!(h.state().compared.is_none());
 }
 
@@ -906,4 +912,242 @@ fn render_compare() {
     h.state_mut().apply(Action::Toggle(alpha), &ctx);
     h.run_steps(3);
     h.render().unwrap().save(out.join("compare-view.png")).unwrap();
+}
+
+/// Starts a scan whose findings the test sends by hand, so each stage can be looked at.
+fn played_scan(h: &mut Harness<'_, App>, path: &str) -> (mpsc::Sender<ScanMessage>, Arc<Progress>) {
+    let (tx, rx) = mpsc::channel();
+    let progress = Arc::new(Progress::new());
+    h.state_mut().show_scan(vec![PathBuf::from(path)], progress.clone(), rx);
+    h.step();
+    (tx, progress)
+}
+
+fn found(tx: &mpsc::Sender<ScanMessage>, event: scan::Event) {
+    tx.send(ScanMessage::Found(event)).unwrap();
+}
+
+fn found_root(tx: &mpsc::Sender<ScanMessage>, path: &str) {
+    found(tx, scan::Event::Root { part: 0, path: path.into(), key: 0 });
+}
+
+fn found_listing(tx: &mpsc::Sender<ScanMessage>, dir: u32, first_subdir: u32, entries: Vec<crate::model::Entry>) {
+    found(tx, scan::Event::Listing(scan::Listing { dir, first_subdir, unreadable: false, entries }));
+}
+
+fn file_entry(name: &str, size: u64) -> crate::model::Entry {
+    crate::model::Entry { name: name.into(), size, flags: 0 }
+}
+
+fn dir_entry(name: &str) -> crate::model::Entry {
+    crate::model::Entry { name: name.into(), size: 0, flags: crate::model::flags::DIR }
+}
+
+fn finish_scan(tx: &mpsc::Sender<ScanMessage>, result: anyhow::Result<()>) {
+    if result.is_ok() {
+        let info = crate::model::ScanInfo { method: "walk", elapsed: Duration::from_millis(1500), ..Default::default() };
+        found(tx, scan::Event::Done { part: 0, info });
+    }
+    tx.send(ScanMessage::Finished(result)).unwrap();
+}
+
+fn child_names(app: &App, id: NodeId) -> Vec<String> {
+    tree(app).node(id).children.iter().map(|&c| tree(app).node(c).name.to_string()).collect()
+}
+
+#[test]
+fn a_scan_shows_its_tree_while_it_runs() {
+    let mut h = idle_harness();
+    let (tx, _progress) = played_scan(&mut h, "X:\\data");
+    // Nothing found yet: progress only.
+    h.get_by_label("Scanning X:\\data");
+    assert!(h.query_by_label("File types").is_none());
+
+    // The top folder arrives: the tree, the file types and the treemap show it right away.
+    found_root(&tx, "X:\\data");
+    found_listing(&tx, 0, 1, vec![file_entry("notes.txt", 300_000), dir_entry("photos"), dir_entry("video"), file_entry("setup.exe", 200_000)]);
+    wait(&mut h, "the top folder in the treemap", |app| app.treemap.is_current());
+    h.get_by_label("File types");
+    h.get_by_label(".txt");
+    h.get_by_label("📄 notes.txt");
+    h.get_by_label("📁 photos");
+    let app = h.state();
+    assert!(app.scan.is_some() && view(app).scanning);
+    assert!(tree(app).node(node_named(app, "photos")).is_pending(), "found, but not read yet");
+    assert_eq!(tree(app).node(tree(app).root()).size, 500_000);
+    assert_eq!(child_names(app, tree(app).root()), ["notes.txt", "setup.exe", "photos", "video"]);
+    // Progress stays on screen above the tree, and the totals say they aren't final.
+    h.get_by_label("Scanning X:\\data");
+    h.get_by_label("Cancel");
+    h.get_by_label_contains(&format!("{}  •  2 files  •  2 folders  •  so far", format_size(500_000)));
+
+    // A folder further down fills up: it moves to the top, and gets its tile.
+    found_listing(&tx, 2, 3, vec![file_entry("film.mkv", 900_000)]);
+    h.run_steps(3);
+    let app = h.state();
+    assert_eq!(child_names(app, tree(app).root()), ["video", "notes.txt", "setup.exe", "photos"]);
+    assert!(h.get_by_label("📁 video").rect().top() < h.get_by_label("📄 notes.txt").rect().top());
+    let film = node_named(h.state(), "film.mkv");
+    wait(&mut h, "the new file in the treemap", |app| app.treemap.is_current() && app.treemap.tile_center(tree(app), film).is_some());
+
+    // The tree can be used meanwhile: clicking a tile selects the file and shows its row.
+    let pos = tile_center(&h, film);
+    click_at(&mut h, pos, PointerButton::Primary);
+    assert_eq!(view(h.state()).selected, Some(film));
+    h.get_by_label("📄 film.mkv");
+
+    // But nothing can be deleted or rescanned until the scan has finished.
+    h.get_by_label("📁 video").click_secondary();
+    h.run_steps(2);
+    assert!(!is_disabled(h.get_by_label("Copy path")));
+    assert!(is_disabled(h.get_by_label("Move to Recycle Bin…")));
+    assert!(is_disabled(h.get_by_label("Rescan this folder")));
+    h.get_by_label("Select in tree").click();
+    h.run_steps(2);
+    h.key_press(Key::Delete);
+    h.run_steps(2);
+    assert!(h.state().confirm_delete.is_none());
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Deleting and rescanning have to wait")));
+
+    // The rest arrives and the scan ends: the same tree, now complete.
+    found_listing(&tx, 1, 3, vec![file_entry("cat.jpg", 50_000)]);
+    finish_scan(&tx, Ok(()));
+    wait(&mut h, "the finished scan", scanned);
+    let app = h.state();
+    assert!(!view(app).scanning);
+    assert!(!tree(app).node(node_named(app, "photos")).is_pending());
+    assert_eq!(view(app).selected, Some(node_named(app, "video")), "the selection is kept");
+    assert_eq!(tree(app).node(tree(app).root()).size, 1_450_000);
+    assert_eq!(tree(app).info.method, "walk");
+    let message = app.message.as_ref().map(|m| m.text.clone()).unwrap_or_default();
+    assert!(message.starts_with("Scanned 4 files"), "{message}");
+    assert!(h.query_by_label("Cancel").is_none());
+    h.get_by_label_contains("4 files  •  2 folders  •  walk in 1.5 s");
+    h.get_by_label("📁 video").click_secondary();
+    h.run_steps(2);
+    assert!(!is_disabled(h.get_by_label("Move to Recycle Bin…")));
+}
+
+#[test]
+fn a_cancelled_or_failed_scan_takes_its_tree_away() {
+    let mut h = idle_harness();
+    let (tx, _progress) = played_scan(&mut h, "X:\\data");
+    found_root(&tx, "X:\\data");
+    found_listing(&tx, 0, 1, vec![file_entry("notes.txt", 300_000)]);
+    wait(&mut h, "the top folder in the treemap", |app| app.treemap.is_current());
+    h.get_by_label("📄 notes.txt");
+
+    finish_scan(&tx, Err(Cancelled.into()));
+    wait(&mut h, "the cancelled scan", |app| app.scan.is_none());
+    assert!(h.state().loaded.is_none());
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text == "Scan cancelled" && !m.error));
+    assert!(h.query_by_label("📄 notes.txt").is_none());
+    h.get_by_label_contains("See where your disk space goes");
+
+    let (tx, _progress) = played_scan(&mut h, "X:\\data");
+    found_root(&tx, "X:\\data");
+    found_listing(&tx, 0, 1, vec![file_entry("notes.txt", 300_000)]);
+    h.run_steps(3);
+    finish_scan(&tx, Err(anyhow::anyhow!("the drive went away")));
+    wait(&mut h, "the failed scan", |app| app.scan.is_none());
+    assert!(h.state().loaded.is_none());
+    let message = h.state().message.as_ref().unwrap();
+    assert!(message.error);
+    assert_eq!(message.text, "Scan of X:\\data failed: the drive went away");
+}
+
+#[test]
+fn the_highlighted_file_type_is_followed_while_a_scan_reorders_them() {
+    let mut h = idle_harness();
+    let (tx, _progress) = played_scan(&mut h, "X:\\data");
+    found_root(&tx, "X:\\data");
+    found_listing(&tx, 0, 1, vec![file_entry("a.txt", 10_000), file_entry("b.bin", 5_000)]);
+    h.run_steps(3);
+    h.get_by_label(".txt").click();
+    h.run_steps(2);
+    assert_eq!(view(h.state()).highlight_ext, Some(0));
+    assert_eq!(&*tree(h.state()).exts()[0].name, "txt");
+
+    // More .bin files than .txt now: the two types swap places.
+    found_listing(&tx, 1, 1, vec![]);
+    found(&tx, scan::Event::Listing(scan::Listing { dir: 0, first_subdir: 1, unreadable: false, entries: vec![file_entry("c.bin", 90_000)] }));
+    finish_scan(&tx, Ok(()));
+    wait(&mut h, "the finished scan", scanned);
+    let app = h.state();
+    assert_eq!(&*tree(app).exts()[1].name, "txt");
+    assert_eq!(view(app).highlight_ext, Some(1), "still .txt");
+    assert_eq!(app.treemap.shown_highlight(), Some(Some(1)));
+}
+
+#[test]
+fn a_result_for_an_earlier_tree_is_not_applied() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    let big = node_named(h.state(), "big.bin");
+    let path = tree(h.state()).path_of(big).unwrap();
+    let earlier = h.state().epoch - 1;
+    h.state_mut().finish_job(JobResult::Deleted { epoch: earlier, node: big, path, result: Ok(()) });
+    assert!(tree(h.state()).is_reachable(big));
+    assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 1_000_000);
+}
+
+#[test]
+fn cancelling_drops_what_was_found_but_not_shown_yet() {
+    let mut h = idle_harness();
+    let (tx, progress) = played_scan(&mut h, "X:\\data");
+    found_root(&tx, "X:\\data");
+    found_listing(&tx, 0, 1, vec![file_entry("notes.txt", 300_000), dir_entry("photos")]);
+    h.run_steps(3);
+    h.get_by_label("Cancel").click();
+    h.step();
+    assert!(progress.is_cancelled());
+    // Still waiting for the scan to stop: the tree stays, with the button saying so.
+    h.run_steps(2);
+    assert!(h.state().scan.is_some());
+    h.get_by_label("Cancelling…");
+
+    // Even a scan that got to its end before it noticed counts as cancelled.
+    found_listing(&tx, 1, 2, vec![file_entry("cat.jpg", 50_000)]);
+    finish_scan(&tx, Ok(()));
+    h.run_steps(2);
+    assert!(h.state().scan.is_none() && h.state().loaded.is_none());
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text == "Scan cancelled"));
+}
+
+/// Frame times while a real scan grows the tree on screen, and how far the window lags behind
+/// the scan: `DIRSTAT_LIVE_SCAN_DIR=<folder> cargo test --release --lib live_scan_cost -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn live_scan_cost() {
+    let Some(dir) = std::env::var_os("DIRSTAT_LIVE_SCAN_DIR").map(PathBuf::from) else { return };
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 840.0))
+        .with_step_dt(1.0 / 60.0)
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
+        .build_eframe(move |cc| App::new(cc, vec![dir], Method::Walk));
+    let start = Instant::now();
+    let (mut times, mut first_shown) = (Vec::new(), None);
+    while h.state().scan.is_some() {
+        let frame = Instant::now();
+        h.step();
+        let shapes = h.output().shapes.clone();
+        h.ctx.tessellate(shapes, 1.0);
+        times.push(frame.elapsed().as_secs_f64() * 1000.0);
+        if first_shown.is_none() && h.state().loaded.as_ref().is_some_and(|l| !l.tree.node(l.tree.root()).children.is_empty()) {
+            first_shown = Some(start.elapsed());
+        }
+        // The real window draws a frame about every 16 ms while a scan runs.
+        std::thread::sleep(Duration::from_millis(16).saturating_sub(frame.elapsed()));
+    }
+    let total = start.elapsed();
+    let t = tree(h.state());
+    let root = t.node(t.root());
+    println!("{} files, {} folders, {}", format_count(root.files), format_count(root.dirs), format_size(root.size));
+    println!("first shown after {:.2} s", first_shown.unwrap_or(total).as_secs_f64());
+    println!("scan took {:.2} s; the window had it all after {:.2} s", t.info.elapsed.as_secs_f64(), total.as_secs_f64());
+    times.sort_by(f64::total_cmp);
+    let at = |q: usize| times[(times.len() * q / 100).min(times.len() - 1)];
+    let avg = times.iter().sum::<f64>() / times.len() as f64;
+    println!("{} frames: avg {avg:.2} ms   p95 {:.2} ms   p99 {:.2} ms   max {:.2} ms", times.len(), at(95), at(99), at(100));
 }

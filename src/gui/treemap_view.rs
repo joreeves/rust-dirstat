@@ -230,7 +230,7 @@ pub fn show(ui: &mut egui::Ui, source: &Source, view: &mut View, tm: &mut Treema
     response.context_menu(|ui| {
         if let Some(id) = context_node.filter(|&id| tree.is_reachable(id)) {
             match source {
-                Source::Scan(tree) => context_menu(ui, tree, id, actions),
+                Source::Scan(tree) => context_menu(ui, tree, id, view.scanning, actions),
                 Source::Diff(diff) => diff_view::context_menu(ui, diff, id, actions),
             }
         }

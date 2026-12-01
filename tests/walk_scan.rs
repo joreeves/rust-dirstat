@@ -106,8 +106,8 @@ fn rescan_graft_reflects_changes() {
     write(&dir.path().join("work").join("new.bin"), 300);
     let work = find(&tree, "work").unwrap();
     let path = tree.path_of(work).unwrap();
-    let rescanned = scan::walk::walk(&path, &Progress::new()).unwrap();
-    tree.graft(work, rescanned);
+    let rescanned = scan::walk_folder(&path, &Progress::new()).unwrap();
+    tree.graft(work, &rescanned);
     assert_eq!(tree.node(tree.root()).size, 310);
     assert!(find(&tree, "new.bin").is_some());
 }
@@ -140,4 +140,94 @@ fn scan_many_combines_locations_and_skips_failures() {
 fn missing_path_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     assert!(scan::scan(&dir.path().join("does-not-exist"), Method::Walk, &Progress::new()).is_err());
+}
+
+/// What a tree shows, as one line per item in display order.
+fn outline(tree: &Tree) -> Vec<String> {
+    tree.preorder(tree.root(), None)
+        .map(|(id, depth)| {
+            let n = tree.node(id);
+            format!("{depth} {} {} {} {}", n.name, n.size, n.files, n.dirs)
+        })
+        .collect()
+}
+
+#[test]
+fn events_assemble_into_the_same_tree_as_a_plain_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..40 {
+        let folder = dir.path().join(format!("d{}", i % 7)).join(format!("e{}", i % 3)).join(format!("f{}", i % 2));
+        write(&folder.join(format!("file{i}.bin")), 100 * (i + 1));
+        write(&dir.path().join(format!("d{}", i % 7)).join(format!("top{i}.txt")), 10 + i);
+    }
+    fs::create_dir(dir.path().join("empty")).unwrap();
+    let total: u64 = (0..40u64).map(|i| 100 * (i + 1) + 10 + i).sum();
+    let paths = [dir.path().to_path_buf()];
+
+    let events = std::sync::Mutex::new(Vec::new());
+    scan::scan_events(&paths, Method::Walk, &Progress::new(), &|event| events.lock().unwrap().push(event)).unwrap();
+    let events = events.into_inner().unwrap();
+    assert!(events.len() > 40, "one event per folder, not one for the whole scan");
+
+    // The tree is complete and in order after every single event: this is what the window
+    // shows while the scan runs. A folder is never reported before the folder it is in, or its
+    // files would be missing from the totals at the end.
+    let (mut tree, mut assembly) = scan::Assembly::new(&paths);
+    let mut sizes = Vec::new();
+    for event in events {
+        assembly.apply(&mut tree, event);
+        assembly.settle(&mut tree);
+        let mut expected = tree.clone();
+        expected.finalize();
+        assert_eq!(outline(&tree), outline(&expected));
+        sizes.push(tree.node(tree.root()).size);
+    }
+    assembly.finish(&mut tree);
+    assert!(sizes.windows(2).all(|pair| pair[0] <= pair[1]), "the total only grows");
+    assert!(tree.preorder(tree.root(), None).all(|(id, _)| !tree.node(id).is_pending()), "every folder was read");
+    assert_eq!(sizes.last(), Some(&total));
+
+    let plain = scan::scan_many(&paths, Method::Walk, &Progress::new()).unwrap();
+    assert_eq!(outline(&tree), outline(&plain));
+    assert_eq!(tree.info.method, "walk");
+    let ext_names = |t: &Tree| t.exts().iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+    assert_eq!(ext_names(&tree), ext_names(&plain));
+}
+
+#[test]
+fn a_big_folder_arrives_in_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = scan::LISTING_CHUNK + 150;
+    for i in 0..files {
+        fs::write(dir.path().join(format!("f{i:05}.txt")), b"x").unwrap();
+    }
+    // Folders are listed in name order on NTFS, so these fall into different parts. Each holds
+    // one file of its own size, which shows whether a folder got the right contents.
+    for (name, len) in [("a_first", 1000), ("m_middle", 2000), ("z_last", 3000)] {
+        write(&dir.path().join(name).join("inside.bin"), len);
+    }
+    let paths = [dir.path().to_path_buf()];
+
+    let events = std::sync::Mutex::new(Vec::new());
+    scan::scan_events(&paths, Method::Walk, &Progress::new(), &|event| events.lock().unwrap().push(event)).unwrap();
+    let events = events.into_inner().unwrap();
+    let biggest = events.iter().filter_map(|e| if let scan::Event::Listing(l) = e { Some(l.entries.len()) } else { None }).max();
+    assert_eq!(biggest, Some(scan::LISTING_CHUNK), "no part is bigger than a chunk");
+
+    let (mut tree, mut assembly) = scan::Assembly::new(&paths);
+    for event in events {
+        assembly.apply(&mut tree, event);
+        // Settling between the parts must leave the folder in order all the same.
+        assembly.settle(&mut tree);
+    }
+    assembly.finish(&mut tree);
+    let root = tree.node(tree.root());
+    assert_eq!((root.files, root.dirs), (files as u64 + 3, 3));
+    assert_eq!(root.size, files as u64 + 6000);
+    for (name, len) in [("a_first", 1000), ("m_middle", 2000), ("z_last", 3000)] {
+        let folder = tree.node(find(&tree, name).unwrap());
+        assert_eq!((folder.size, folder.files), (len, 1), "{name}");
+    }
+    let plain = scan::scan_many(&paths, Method::Walk, &Progress::new()).unwrap();
+    assert_eq!(outline(&tree), outline(&plain));
 }

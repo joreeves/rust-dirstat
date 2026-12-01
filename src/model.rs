@@ -1,8 +1,12 @@
 //! The scanned directory tree, stored as an arena of nodes indexed by [`NodeId`].
 //!
-//! Both scanners produce a [`Tree`]: the walker by flattening its owned [`ScanNode`] tree, the
-//! MFT scanner by calling [`Tree::add_child`] directly. After building, [`Tree::finalize`] sums
-//! sizes bottom-up, sorts children largest-first and builds the per-extension statistics.
+//! A tree is built in one of two ways:
+//! - All at once: add nodes with [`Tree::add_child`] (as the MFT scanner does) or from a
+//!   [`ScanNode`], then call [`Tree::finalize`], which sums sizes bottom-up, sorts children
+//!   largest-first and builds the per-extension statistics.
+//! - A folder at a time, while it is on screen: [`Tree::add_listing`] keeps every total up to
+//!   date as it goes, and [`Tree::settle`] puts the folders it touched back in order. This is
+//!   how a directory walk arrives.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +38,9 @@ pub mod flags {
     pub const GROUP: u8 = 8;
     /// A synthetic node whose descendants have no reliable path (e.g. `<Orphaned>`).
     pub const NO_PATH: u8 = 16;
+    /// A directory that a running scan has found but not read yet: its contents are still to
+    /// come (see [`Tree::add_listing`](super::Tree::add_listing)). No finished scan has any.
+    pub const PENDING: u8 = 32;
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +74,11 @@ impl Node {
     #[inline]
     pub fn is_unreadable(&self) -> bool {
         self.flags & flags::UNREADABLE != 0
+    }
+    /// Found by a running scan, but not read yet.
+    #[inline]
+    pub fn is_pending(&self) -> bool {
+        self.flags & flags::PENDING != 0
     }
     #[inline]
     pub fn is_synthetic(&self) -> bool {
@@ -108,7 +120,48 @@ pub struct ScanInfo {
     pub bad_records: u64,
 }
 
-/// An owned tree as produced by the directory walker before it is flattened into a [`Tree`].
+/// One item of a folder, as a scanner lists it (see [`Tree::add_listing`]).
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    /// Logical size in bytes. Not used for folders, whose size is the sum of what they hold.
+    pub size: u64,
+    pub flags: u8,
+}
+
+/// Folders whose children are waiting for [`Tree::settle`] to put them in order.
+#[derive(Clone, Debug, Default)]
+struct Pending {
+    /// Folders that got their first children: these are sorted from scratch.
+    listed: Vec<NodeId>,
+    /// Nodes that may be in the wrong place among their siblings: their totals changed, or
+    /// they were added to a folder that already had children.
+    changed: Vec<NodeId>,
+    /// Per node, which of the marks below are set. It can be shorter than the arena.
+    marks: Vec<u8>,
+}
+
+/// [`Pending::marks`]: the node is in `listed`.
+const MARK_LISTED: u8 = 1;
+/// [`Pending::marks`]: the node is in `changed`.
+const MARK_CHANGED: u8 = 2;
+/// [`Pending::marks`]: this settle has already reordered the node's children.
+const MARK_ORDERED: u8 = 4;
+
+impl Pending {
+    /// Sets `mark` on `id`. Returns false if it was already set.
+    fn mark(&mut self, id: NodeId, mark: u8, arena_len: usize) -> bool {
+        if self.marks.len() <= id.index() {
+            self.marks.resize(arena_len, 0);
+        }
+        let m = &mut self.marks[id.index()];
+        let new = *m & mark == 0;
+        *m |= mark;
+        new
+    }
+}
+
+/// An owned tree, a convenient way to write one out by hand (see [`Tree::from_scan`]).
 #[derive(Debug, Default, Clone)]
 pub struct ScanNode {
     pub name: String,
@@ -124,6 +177,7 @@ pub struct Tree {
     root_path: PathBuf,
     exts: Vec<ExtStat>,
     ext_map: HashMap<Box<str>, u32>,
+    pending: Pending,
     pub info: ScanInfo,
 }
 
@@ -148,11 +202,22 @@ impl Tree {
             root_path,
             exts: Vec::new(),
             ext_map: HashMap::new(),
+            pending: Pending::default(),
             info: ScanInfo::default(),
         }
     }
 
-    /// Builds and finalizes a tree from a walker result whose root corresponds to `root_path`.
+    /// A tree whose root only groups its children, such as several drives side by side. The
+    /// root has no path of its own, so each child's name is a full path.
+    pub fn virtual_root(name: &str) -> Self {
+        let mut tree = Self::new(PathBuf::new());
+        let root = &mut tree.nodes[0];
+        root.name = name.into();
+        root.flags |= flags::GROUP;
+        tree
+    }
+
+    /// Builds and finalizes a tree written out as a [`ScanNode`] whose root is `root_path`.
     pub fn from_scan(root_path: impl Into<PathBuf>, scan: ScanNode) -> Self {
         let mut tree = Self::new(root_path);
         let root = tree.root;
@@ -191,10 +256,14 @@ impl Tree {
     /// Appends a child under `parent`. Sizes of ancestors are not updated until
     /// [`Tree::finalize`] (or the `remove`/`graft` helpers) run.
     pub fn add_child(&mut self, parent: NodeId, name: &str, size: u64, node_flags: u8) -> NodeId {
+        self.push_node(parent, name.into(), size, node_flags)
+    }
+
+    fn push_node(&mut self, parent: NodeId, name: Box<str>, size: u64, node_flags: u8) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("more than 4 billion nodes"));
-        let ext = if node_flags & flags::DIR != 0 { NO_EXT } else { self.intern_ext(name) };
+        let ext = if node_flags & flags::DIR != 0 { NO_EXT } else { self.intern_ext(&name) };
         self.nodes.push(Node {
-            name: name.into(),
+            name,
             parent: Some(parent),
             children: Vec::new(),
             size: if node_flags & flags::DIR != 0 { 0 } else { size },
@@ -208,7 +277,111 @@ impl Tree {
         id
     }
 
-    /// Adds an owned walker subtree under `parent` and returns the id of its top node.
+    /// Adds the entries of folder `dir`, bringing the totals of `dir`, of every folder above
+    /// it and of the file types up to date. Use it to grow a tree that is already on screen:
+    /// unlike [`Tree::add_child`], it needs no [`Tree::finalize`] afterwards. Only the order of
+    /// children is left for [`Tree::settle`], which must run before the tree is read again.
+    ///
+    /// Folders among the entries are marked [`flags::PENDING`] until their own listing is added.
+    /// A big folder can be added in several parts.
+    ///
+    /// Returns the id of the first new node; the others follow it in the order given.
+    pub fn add_listing(&mut self, dir: NodeId, unreadable: bool, entries: impl IntoIterator<Item = Entry>) -> NodeId {
+        let first = NodeId(u32::try_from(self.nodes.len()).expect("more than 4 billion nodes"));
+        let (mut size, mut files, mut dirs) = (0u64, 0u64, 0u64);
+        for entry in entries {
+            let pending = if entry.flags & flags::DIR != 0 { flags::PENDING } else { 0 };
+            let id = self.push_node(dir, entry.name.into_boxed_str(), entry.size, entry.flags | pending);
+            let n = &mut self.nodes[id.index()];
+            size += n.size;
+            if n.is_dir() {
+                dirs += 1;
+            } else if n.is_file() {
+                n.files = 1;
+                files += 1;
+                let stat = &mut self.exts[n.ext as usize];
+                stat.bytes += n.size;
+                stat.files += 1;
+            }
+        }
+        let listed = &mut self.nodes[dir.index()];
+        listed.flags &= !flags::PENDING;
+        if unreadable {
+            listed.flags |= flags::UNREADABLE;
+        }
+        let arena_len = self.nodes.len();
+        let new = (first.0..arena_len as u32).map(NodeId);
+        let had_children = self.nodes[dir.index()].children.len() > new.len();
+        if had_children && self.pending.marks.get(dir.index()).is_none_or(|m| m & MARK_LISTED == 0) {
+            // The children it had are in order: only the new ones need placing.
+            for id in new {
+                self.pending.mark(id, MARK_CHANGED, arena_len);
+                self.pending.changed.push(id);
+            }
+        } else if self.pending.mark(dir, MARK_LISTED, arena_len) {
+            self.pending.listed.push(dir);
+        }
+        if (size, files, dirs) != (0, 0, 0) {
+            let mut cur = Some(dir);
+            while let Some(id) = cur {
+                let n = &mut self.nodes[id.index()];
+                n.size += size;
+                n.files += files;
+                n.dirs += dirs;
+                cur = n.parent;
+                if self.pending.mark(id, MARK_CHANGED, arena_len) {
+                    self.pending.changed.push(id);
+                }
+            }
+        }
+        first
+    }
+
+    /// Puts the children of every folder touched by [`Tree::add_listing`] since the last call
+    /// back in order, largest first. The work is in proportion to what was added, not to the
+    /// size of the tree, so this can run many times a second while a scan is on screen.
+    pub fn settle(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.marks.resize(self.nodes.len(), 0);
+        for &dir in &pending.listed {
+            self.resort_children_of(dir);
+        }
+        // In every other folder with a changed child, the children that didn't change are
+        // still in order. Take the changed ones out, sort them, and merge them back in. A
+        // folder can have many thousands of children, so each place is found by binary search.
+        let (mut ordered, mut kept, mut moved) = (Vec::new(), Vec::new(), Vec::new());
+        for &id in &pending.changed {
+            let Some(parent) = self.nodes[id.index()].parent else { continue };
+            if pending.marks[parent.index()] & (MARK_LISTED | MARK_ORDERED) != 0 {
+                continue;
+            }
+            pending.marks[parent.index()] |= MARK_ORDERED;
+            ordered.push(parent);
+            let mut children = std::mem::take(&mut self.nodes[parent.index()].children);
+            kept.clear();
+            moved.clear();
+            for &child in &children {
+                if pending.marks[child.index()] & MARK_CHANGED != 0 { moved.push(child) } else { kept.push(child) }
+            }
+            self.sort_children(&mut moved);
+            children.clear();
+            let mut from = 0;
+            for &child in &moved {
+                let at = from + kept[from..].partition_point(|&k| self.child_order(k, child).is_lt());
+                children.extend_from_slice(&kept[from..at]);
+                children.push(child);
+                from = at;
+            }
+            children.extend_from_slice(&kept[from..]);
+            self.nodes[parent.index()].children = children;
+        }
+        for id in pending.listed.drain(..).chain(pending.changed.drain(..)).chain(ordered) {
+            pending.marks[id.index()] = 0;
+        }
+        self.pending = pending;
+    }
+
+    /// Adds an owned subtree under `parent` and returns the id of its top node.
     pub fn add_scan_tree(&mut self, parent: NodeId, node: ScanNode) -> NodeId {
         let ScanNode { name, size, flags: f, children } = node;
         let top = self.add_child(parent, &name, size, f);
@@ -270,11 +443,14 @@ impl Tree {
         }
     }
 
+    /// The order of two children of one folder: larger first, then by name.
+    fn child_order(&self, a: NodeId, b: NodeId) -> std::cmp::Ordering {
+        let (na, nb) = (&self.nodes[a.index()], &self.nodes[b.index()]);
+        nb.size.cmp(&na.size).then_with(|| na.name.cmp(&nb.name))
+    }
+
     fn sort_children(&self, children: &mut [NodeId]) {
-        children.sort_unstable_by(|&a, &b| {
-            let (na, nb) = (&self.nodes[a.index()], &self.nodes[b.index()]);
-            nb.size.cmp(&na.size).then_with(|| na.name.cmp(&nb.name))
-        });
+        children.sort_unstable_by(|&a, &b| self.child_order(a, b));
     }
 
     fn resort_children_of(&mut self, id: NodeId) {
@@ -311,13 +487,20 @@ impl Tree {
             }
             stack.extend(n.children.iter().copied());
         }
+        self.sort_exts();
+    }
+
+    /// Re-sorts the extension table by total bytes, as [`Tree::rebuild_ext_stats`] does but
+    /// trusting the totals it has (which [`Tree::add_listing`] keeps up to date). If the order
+    /// changed, returns the new index of each old index, for remapping indices held elsewhere.
+    pub fn sort_exts(&mut self) -> Option<Vec<u32>> {
         let mut order: Vec<u32> = (0..self.exts.len() as u32).collect();
         order.sort_by(|&a, &b| {
             let (ea, eb) = (&self.exts[a as usize], &self.exts[b as usize]);
             eb.bytes.cmp(&ea.bytes).then_with(|| eb.files.cmp(&ea.files)).then_with(|| ea.name.cmp(&eb.name))
         });
         if order.iter().enumerate().all(|(i, &o)| i as u32 == o) {
-            return;
+            return None;
         }
         let mut remap = vec![0u32; order.len()];
         for (new, &old) in order.iter().enumerate() {
@@ -334,6 +517,7 @@ impl Tree {
         for v in self.ext_map.values_mut() {
             *v = remap[*v as usize];
         }
+        Some(remap)
     }
 
     /// Ancestors of `id` from the root down to and including `id`.
@@ -417,37 +601,18 @@ impl Tree {
         self.nodes[id.index()].name = name.into();
     }
 
-    /// Combines separately scanned trees (e.g. several drives) under one virtual root. Each
-    /// part becomes a child named after its root path, so paths below it stay absolute.
-    pub fn combine(parts: Vec<Tree>) -> Tree {
-        let name = parts.iter().map(|t| t.root_path.display().to_string()).collect::<Vec<_>>().join(" + ");
-        let mut tree = Tree::new(PathBuf::new());
-        let root = tree.root;
-        tree.nodes[root.index()].name = name.into_boxed_str();
-        tree.nodes[root.index()].flags |= flags::GROUP;
-        let methods: Vec<&'static str> = parts.iter().map(|t| t.info.method).collect();
-        for part in &parts {
-            tree.append(root, part);
-            tree.info.elapsed += part.info.elapsed;
-            tree.info.unreadable += part.info.unreadable;
-            tree.info.bad_records += part.info.bad_records;
-        }
-        let notes: Vec<String> = parts
-            .iter()
-            .filter_map(|t| t.info.note.as_ref().map(|n| format!("{}: {n}", t.root_path.display())))
-            .collect();
-        tree.info.note = (!notes.is_empty()).then(|| notes.join("; "));
-        tree.info.method = match methods.first() {
-            Some(&first) if methods.iter().all(|&m| m == first) => first,
-            _ => "MFT + walk",
-        };
-        tree.finalize();
-        tree
+    /// Makes folder `id` the root of the tree, with `root_path` as its path. Everything that
+    /// was above or beside it stays in the arena but becomes unreachable.
+    pub fn promote(&mut self, id: NodeId, root_path: impl Into<PathBuf>) {
+        self.root = id;
+        self.root_path = root_path.into();
+        self.nodes[id.index()].parent = None;
+        self.rebuild_ext_stats();
     }
 
-    /// Copies the reachable tree of `other` (including its root) under `parent`.
-    fn append(&mut self, parent: NodeId, other: &Tree) {
-        let mut stack = vec![(other.root, parent)];
+    /// Copies what `other` holds below its root to below `parent`.
+    fn copy_children(&mut self, parent: NodeId, other: &Tree) {
+        let mut stack: Vec<(NodeId, NodeId)> = other.node(other.root).children.iter().map(|&c| (c, parent)).collect();
         while let Some((src, dst_parent)) = stack.pop() {
             let n = other.node(src);
             let id = self.add_child(dst_parent, &n.name, n.size, n.flags);
@@ -496,19 +661,18 @@ impl Tree {
         true
     }
 
-    /// Replaces the contents of directory `id` with a freshly scanned subtree (from the walker),
-    /// updating ancestor totals. The old children stay in the arena but become unreachable.
-    pub fn graft(&mut self, id: NodeId, scan: ScanNode) {
+    /// Replaces the contents of directory `id` with those of `scan`, a fresh scan of that
+    /// folder, updating ancestor totals. The old children stay in the arena but become
+    /// unreachable.
+    pub fn graft(&mut self, id: NodeId, scan: &Tree) {
         let old = &self.nodes[id.index()];
         let (old_size, old_files, old_dirs) = (old.size, old.files, old.dirs);
         {
             let n = &mut self.nodes[id.index()];
             n.children.clear();
-            n.flags = (n.flags & !flags::UNREADABLE) | (scan.flags & flags::UNREADABLE);
+            n.flags = (n.flags & !flags::UNREADABLE) | (scan.node(scan.root).flags & flags::UNREADABLE);
         }
-        for child in scan.children {
-            self.add_scan_tree(id, child);
-        }
+        self.copy_children(id, scan);
         self.recompute_subtree(id);
         let new = &self.nodes[id.index()];
         let (new_size, new_files, new_dirs) = (new.size, new.files, new.dirs);
@@ -590,6 +754,11 @@ mod tests {
         tree.preorder(tree.root(), None).map(|(id, _)| id).find(|&id| &*tree.node(id).name == name).unwrap()
     }
 
+    /// Like `find`, but also finds nodes that are no longer part of the tree.
+    fn find_any(tree: &Tree, name: &str) -> NodeId {
+        (0..tree.arena_len() as u32).map(NodeId).find(|&id| &*tree.node(id).name == name).unwrap()
+    }
+
     #[test]
     fn finalize_sums_and_sorts() {
         let t = sample();
@@ -644,7 +813,8 @@ mod tests {
         let mut t = sample();
         let sub = find(&t, "sub");
         let old_child = find(&t, "b.TXT");
-        t.graft(sub, dir("sub", vec![file("new.dat", 1000), dir("d", vec![file("x.txt", 1)])]));
+        let rescanned = Tree::from_scan("", dir("sub", vec![file("new.dat", 1000), dir("d", vec![file("x.txt", 1)])]));
+        t.graft(sub, &rescanned);
         assert!(!t.is_reachable(old_child));
         assert!(t.is_reachable(sub));
         let root = t.node(t.root());
@@ -669,28 +839,170 @@ mod tests {
         assert_eq!(t.path_of(root).unwrap(), PathBuf::from("C:\\"));
     }
 
+    fn entry(name: &str, size: u64, flags: u8) -> Entry {
+        Entry { name: name.into(), size, flags }
+    }
+
+    /// Everything a tree shows: each node with its totals and file type, children in order,
+    /// then the file types that have files.
+    fn outline(t: &Tree) -> Vec<String> {
+        let nodes = t.preorder(t.root(), None).map(|(id, depth)| {
+            let n = t.node(id);
+            let ext = t.exts().get(n.ext as usize).map(|e| &*e.name);
+            format!("{depth} {} {} {} {} {:#x} {ext:?}", n.name, n.size, n.files, n.dirs, n.flags)
+        });
+        let mut exts: Vec<String> = t.exts().iter().filter(|e| e.files > 0).map(|e| format!("ext {} {} {}", e.name, e.bytes, e.files)).collect();
+        exts.sort();
+        nodes.chain(exts).collect()
+    }
+
     #[test]
-    fn combine_puts_drives_under_a_virtual_root() {
-        let mut c = Tree::from_scan("C:\\", dir("C", vec![file("pagefile.sys", 100), dir("Users", vec![file("a.txt", 5)])]));
-        c.info.method = "MFT";
-        c.info.unreadable = 1;
-        let mut d = Tree::from_scan("D:\\", dir("D", vec![file("movie.mkv", 1000)]));
-        d.info.method = "walk";
-        d.info.note = Some("MFT unavailable".into());
-        let t = Tree::combine(vec![c, d]);
+    fn a_listing_updates_totals_all_the_way_up() {
+        let mut t = Tree::new("root");
+        let first = t.add_listing(t.root(), false, [entry("a.txt", 10, 0), entry("sub", 0, flags::DIR), entry("link", 0, flags::LINK)]);
+        let sub = NodeId(first.0 + 1);
+        assert_eq!(&*t.node(sub).name, "sub");
+        let deep = t.add_listing(sub, false, [entry("deep", 0, flags::DIR)]);
+        t.add_listing(deep, true, [entry("b.TXT", 100, 0), entry("c.bin", 5, 0)]);
+        t.settle();
+
         let root = t.node(t.root());
-        assert_eq!(&*root.name, "C:\\ + D:\\");
-        assert!(root.is_synthetic());
-        assert_eq!((root.size, root.files, root.dirs), (1105, 3, 3));
-        assert_eq!(t.path_of(t.root()), None);
+        assert_eq!((root.size, root.files, root.dirs), (115, 3, 2));
         let names: Vec<_> = root.children.iter().map(|&c| &*t.node(c).name).collect();
-        assert_eq!(names, ["D:\\", "C:\\"]);
-        assert_eq!(t.path_of(find(&t, "a.txt")).unwrap(), PathBuf::from("C:\\Users\\a.txt"));
-        assert_eq!(t.path_of(root.children[0]).unwrap(), PathBuf::from("D:\\"));
-        assert_eq!(t.info.method, "MFT + walk");
-        assert_eq!(t.info.unreadable, 1);
-        assert_eq!(t.info.note.as_deref(), Some("D:\\: MFT unavailable"));
-        assert_eq!(&*t.exts()[0].name, "mkv");
+        assert_eq!(names, ["sub", "a.txt", "link"]);
+        assert_eq!((t.node(sub).size, t.node(sub).files, t.node(sub).dirs), (105, 2, 1));
+        assert!(t.node(deep).is_unreadable());
+        assert!(!t.node(sub).is_pending() && !t.node(deep).is_pending());
+        assert_eq!(t.node(first).files, 1);
+        assert_eq!(t.node(NodeId(first.0 + 2)).files, 0, "a link is not a file");
+        // File types are counted as files arrive; putting them in order is a separate step.
+        let txt = t.exts().iter().find(|e| &*e.name == "txt").unwrap();
+        assert_eq!((txt.bytes, txt.files), (110, 2));
+    }
+
+    #[test]
+    fn settling_moves_a_folder_that_grew_past_its_siblings() {
+        let mut t = Tree::new("root");
+        let first = t.add_listing(
+            t.root(),
+            false,
+            [entry("a", 0, flags::DIR), entry("b", 0, flags::DIR), entry("c", 0, flags::DIR), entry("f.bin", 50, 0)],
+        );
+        let (a, b, c) = (first, NodeId(first.0 + 1), NodeId(first.0 + 2));
+        t.settle();
+        assert!(t.node(a).is_pending(), "found, but its contents haven't been added");
+        assert!(!t.node(NodeId(first.0 + 3)).is_pending(), "only folders wait for contents");
+        let order = |t: &Tree| t.node(t.root()).children.iter().map(|&c| t.node(c).name.to_string()).collect::<Vec<_>>().join(" ");
+        assert_eq!(order(&t), "f.bin a b c");
+
+        // Two folders grow in the same round, the one further down by more.
+        t.add_listing(b, false, [entry("x", 60, 0)]);
+        t.add_listing(c, false, [entry("y", 70, 0)]);
+        t.settle();
+        assert_eq!(order(&t), "c b f.bin a");
+
+        // A folder deep inside "a" grows: every folder above it is put back in order.
+        let inner = t.add_listing(a, false, [entry("inner", 0, flags::DIR), entry("small", 1, 0)]);
+        t.settle();
+        assert_eq!(order(&t), "c b f.bin a");
+        t.add_listing(inner, false, [entry("z", 500, 0)]);
+        t.settle();
+        assert_eq!(order(&t), "a c b f.bin");
+        let in_a: Vec<_> = t.node(a).children.iter().map(|&c| &*t.node(c).name).collect();
+        assert_eq!(in_a, ["inner", "small"]);
+    }
+
+    /// Grows a random tree a folder at a time, settling at random moments, and checks after
+    /// each settle that it is exactly the tree `finalize` builds from the same nodes.
+    #[test]
+    fn a_tree_grown_by_listings_matches_a_finalized_one() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for round in 0..12 {
+            let mut t = Tree::new("root");
+            // Folders not listed yet. Taking them in random order is what a parallel walk does.
+            let mut open = vec![t.root()];
+            let mut settles = 0;
+            while !open.is_empty() && t.arena_len() < 1500 {
+                let at = rand(open.len() as u64) as usize;
+                let dir = open.swap_remove(at);
+                let entries: Vec<Entry> = (0..rand(12))
+                    .map(|i| match rand(10) {
+                        0..=2 => entry(&format!("dir{i}"), 0, flags::DIR),
+                        3 => entry(&format!("link{i}"), 0, flags::LINK),
+                        // Few distinct sizes, so equal sizes (ordered by name) are common.
+                        _ => entry(&format!("file{i}.{}", ["txt", "bin", "LOG", "jpg"][rand(4) as usize]), rand(4) * rand(1000), 0),
+                    })
+                    .collect();
+                let count = entries.len() as u32;
+                // Sometimes in two parts, as a big folder arrives, with a settle in between.
+                let mut second = Vec::new();
+                let mut entries = entries;
+                if rand(3) == 0 {
+                    second = entries.split_off(entries.len() / 2);
+                }
+                let first = t.add_listing(dir, rand(20) == 0, entries);
+                if !second.is_empty() {
+                    if rand(2) == 0 {
+                        t.settle();
+                    }
+                    t.add_listing(dir, false, second);
+                }
+                open.extend((first.0..first.0 + count).map(NodeId).filter(|&id| t.node(id).is_dir()));
+                if rand(4) == 0 {
+                    t.settle();
+                    settles += 1;
+                    let mut expected = t.clone();
+                    expected.finalize();
+                    assert_eq!(outline(&t), outline(&expected), "round {round}, settle {settles}");
+                }
+            }
+            t.settle();
+            t.sort_exts();
+            let mut expected = t.clone();
+            expected.finalize();
+            assert_eq!(outline(&t), outline(&expected), "round {round}, at the end");
+            let exts = |t: &Tree| t.exts().iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+            assert_eq!(exts(&t), exts(&expected), "round {round}: file types in the same order");
+        }
+    }
+
+    #[test]
+    fn sorting_file_types_says_where_each_one_went() {
+        let mut t = Tree::new("root");
+        t.add_listing(t.root(), false, [entry("a.txt", 10, 0), entry("b.bin", 5, 0)]);
+        t.settle();
+        assert_eq!(t.sort_exts(), None, "already in order");
+        t.add_listing(t.root(), false, [entry("c.bin", 20, 0), entry("d.log", 30, 0)]);
+        t.settle();
+        // txt was 0, bin 1 and log 2; by size it is log (30), bin (25), txt (10).
+        assert_eq!(t.sort_exts(), Some(vec![2, 1, 0]));
+        let names: Vec<_> = t.exts().iter().map(|e| &*e.name).collect();
+        assert_eq!(names, ["log", "bin", "txt"]);
+        assert_eq!(t.node(find(&t, "a.txt")).ext, 2);
+    }
+
+    #[test]
+    fn promoting_a_folder_makes_it_the_root() {
+        let mut t = Tree::virtual_root("both");
+        let first = t.add_listing(t.root(), false, [entry("one", 0, flags::DIR), entry("two", 0, flags::DIR)]);
+        t.add_listing(first, false, [entry("a.txt", 5, 0)]);
+        t.add_listing(NodeId(first.0 + 1), false, [entry("b.bin", 9, 0)]);
+        t.settle();
+        let old_root = t.root();
+        t.promote(first, "one");
+        assert_eq!(t.root(), first);
+        assert_eq!(t.root_path(), Path::new("one"));
+        assert!(!t.is_reachable(old_root));
+        assert!(!t.is_reachable(find_any(&t, "b.bin")));
+        assert_eq!(t.path_of(find(&t, "a.txt")).unwrap(), Path::new("one").join("a.txt"));
+        let with_files: Vec<_> = t.exts().iter().filter(|e| e.files > 0).map(|e| &*e.name).collect();
+        assert_eq!(with_files, ["txt"], "what is no longer in the tree is not counted");
     }
 
     #[test]
