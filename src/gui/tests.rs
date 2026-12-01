@@ -184,8 +184,17 @@ fn welcome_screen_offers_drives_and_folder_picker() {
         h.step();
         h.step();
         assert!(h.state().scan.is_some(), "scan started for {}", d.root.display());
-        h.get_by_label("Cancel").click();
-        h.step();
+        // Cancel moves from the progress page to the strip above the tree when the first
+        // folders arrive. A click aimed at the old one is lost, so click until one lands.
+        for _ in 0..100 {
+            if h.state().scan.as_ref().is_none_or(|job| job.progress.is_cancelled()) {
+                break;
+            }
+            if let Some(cancel) = h.query_by_label("Cancel") {
+                cancel.click();
+            }
+            h.step();
+        }
         wait(&mut h, "cancelled scan", |app| app.scan.is_none());
         assert!(h.state().message.as_ref().is_some_and(|m| m.text == "Scan cancelled"));
     }
