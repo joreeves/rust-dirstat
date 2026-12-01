@@ -6,6 +6,20 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Clicking **Update** no longer fails now and then with "could not start …-setup.exe: The
+  request is not supported" (or "The handle is invalid"). **Reveal in Explorer** could fail
+  the same way. When the app is started from the Start menu it hides its console window, and
+  it then started other programs with what was left of that console. Whether that worked
+  depended on what Windows had reused those leftovers for, so it changed from one start of
+  the app to the next.
+
+  Versions up to 0.6.0 still have this problem, so their **Update** button can fail. If it
+  does, close rust-dirstat, open it again and click **Update** once more; or run
+  `rust-dirstat update` in a terminal; or download the installer from the
+  [releases page](https://github.com/joreeves/rust-dirstat/releases).
+
 ## [0.6.0] - 2026-12-01
 
 ### Added

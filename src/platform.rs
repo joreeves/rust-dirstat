@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// A mounted drive, as shown in the GUI's drive picker.
 #[derive(Clone, Debug)]
@@ -28,7 +29,10 @@ mod imp {
         BY_HANDLE_FILE_INFORMATION, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
         GetLogicalDrives, GetVolumeInformationW,
     };
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetStdHandle,
+    };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -179,8 +183,34 @@ mod imp {
         // SAFETY: buffer and length match.
         let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
         if count == 1 {
-            // SAFETY: no arguments.
-            unsafe { FreeConsole() };
+            detach_console();
+        }
+    }
+
+    /// Gives up the console, and the standard input, output and error that were connected to it.
+    ///
+    /// `FreeConsole` closes the console's handles but leaves their numbers in place as this
+    /// process's standard handles. Windows soon gives the same numbers to other things the
+    /// process opens (an event, a port, a file). From then on "standard output" would be one of
+    /// those: a message would be written into it, and starting another program would either
+    /// hand it over or fail with an error that depends on what it happens to be ("The handle is
+    /// invalid", "The request is not supported"). So forget those handles: output then goes
+    /// nowhere, and programs start without them.
+    fn detach_console() {
+        let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+        // Only the console's own: a handle redirected to a file or a pipe stays open and stays.
+        let on_console = ids.map(|id| {
+            let mut mode = 0;
+            // SAFETY: valid out pointer; any handle value is fine to ask about.
+            unsafe { GetConsoleMode(GetStdHandle(id), &mut mode) != 0 }
+        });
+        // SAFETY: no arguments.
+        unsafe { FreeConsole() };
+        for (id, on_console) in ids.into_iter().zip(on_console) {
+            if on_console {
+                // SAFETY: null is a valid value: "no handle".
+                unsafe { SetStdHandle(id, null_mut()) };
+            }
         }
     }
 }
@@ -214,18 +244,160 @@ mod imp {
 
 pub use imp::{detach_console_if_owned, drives, file_id, filesystem_name, is_elevated, open_path, relaunch_elevated};
 
+/// Starts `command` and leaves it running, without handing it this process's standard input,
+/// output or error. For programs that have a window of their own (Explorer, the installer):
+/// they have no use for them, and starting them must not depend on what state ours are in.
+pub fn spawn_without_stdio(command: &mut Command) -> io::Result<()> {
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+}
+
 /// Opens Explorer with `path` selected.
 pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
-        Ok(())
+        spawn_without_stdio(Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())))
     }
     #[cfg(not(windows))]
     {
         let dir = path.parent().unwrap_or(path);
         std::process::Command::new("xdg-open").arg(dir).spawn()?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::fs;
+    use std::os::windows::io::IntoRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    /// Set for the process that runs [`console_child`]: what it should try.
+    const ROLE: &str = "DIRSTAT_TEST_CONSOLE_ROLE";
+    /// Where that process writes what happened.
+    const REPORT: &str = "DIRSTAT_TEST_CONSOLE_REPORT";
+
+    /// Runs [`console_child`] in a process that has a console to itself (one without a window),
+    /// as the app has when it's started from the Start menu, and returns its report.
+    fn in_a_console_of_its_own(role: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("report.txt");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::tests::console_child", "--ignored", "--test-threads=1"])
+            .env(ROLE, role)
+            .env(REPORT, &report)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
+        let report = fs::read_to_string(&report).unwrap_or_default();
+        assert!(status.success(), "the child process failed; its report: {report:?}");
+        report
+    }
+
+    fn std_handle(id: u32) -> HANDLE {
+        // SAFETY: no pointers involved.
+        unsafe { GetStdHandle(id) }
+    }
+
+    fn start_something() -> String {
+        match Command::new("cmd").args(["/c", "exit"]).status() {
+            Ok(status) if status.success() => "ok".to_string(),
+            Ok(status) => status.to_string(),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// Not a test of its own: the tests below run it in a separate process, with `ROLE` set.
+    #[test]
+    #[ignore = "run by the console tests, in a process of its own"]
+    fn console_child() {
+        let Ok(role) = std::env::var(ROLE) else { return };
+        let report = PathBuf::from(std::env::var_os(REPORT).expect("report path"));
+        // Standard input, output and error on the console, as a program started on a new console
+        // has them. (This process was started with all three redirected.)
+        let console = |name| fs::OpenOptions::new().read(true).write(true).open(name).expect("a console").into_raw_handle();
+        let input = if role == "detach, input redirected" { fs::File::open("NUL").unwrap().into_raw_handle() } else { console("CONIN$") };
+        // SAFETY: the handles are open, and stay open: nothing owns them any more.
+        unsafe {
+            SetStdHandle(STD_INPUT_HANDLE, input);
+            SetStdHandle(STD_OUTPUT_HANDLE, console("CONOUT$"));
+            SetStdHandle(STD_ERROR_HANDLE, console("CONOUT$"));
+        }
+        let state = |id| {
+            let handle = std_handle(id);
+            // SAFETY: asks about a handle value; any value is fine.
+            let open = unsafe { GetFileType(handle) } != FILE_TYPE_UNKNOWN;
+            if handle.is_null() {
+                "cleared"
+            } else if open {
+                "open"
+            } else {
+                "closed but still set"
+            }
+        };
+        let states = || format!("stdin {}, stdout {}, stderr {}", state(STD_INPUT_HANDLE), state(STD_OUTPUT_HANDLE), state(STD_ERROR_HANDLE));
+        let outcome = match role.as_str() {
+            "detach" => {
+                super::detach_console_if_owned();
+                format!("{}; starting a program: {}", states(), start_something())
+            }
+            "detach, input redirected" => {
+                super::detach_console_if_owned();
+                states()
+            }
+            "closed handles" => {
+                // What giving up the console used to leave behind. (`FreeConsole` closes the
+                // handles a process got with its console; these were opened here, so close them.)
+                // SAFETY: the three are open handles that nothing else owns.
+                unsafe {
+                    FreeConsole();
+                    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                        CloseHandle(std_handle(id));
+                    }
+                }
+                let before = states();
+                let started = super::spawn_without_stdio(Command::new("cmd").args(["/c", "exit"]));
+                let outcome = format!("{before}; starting a program: {}", started.map_or_else(|e| e.to_string(), |()| "ok".to_string()));
+                // The test harness prints when this returns: not into a closed handle.
+                for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                    // SAFETY: null is a valid value: "no handle".
+                    unsafe { SetStdHandle(id, null_mut()) };
+                }
+                outcome
+            }
+            other => format!("unknown role {other:?}"),
+        };
+        fs::write(report, outcome).unwrap();
+    }
+
+    #[test]
+    fn giving_up_the_console_forgets_its_standard_handles() {
+        assert_eq!(
+            in_a_console_of_its_own("detach"),
+            "stdin cleared, stdout cleared, stderr cleared; starting a program: ok"
+        );
+        // A handle that isn't the console's is still good afterwards, so it stays.
+        assert_eq!(in_a_console_of_its_own("detach, input redirected"), "stdin open, stdout cleared, stderr cleared");
+    }
+
+    #[test]
+    fn a_program_starts_even_when_the_standard_handles_are_closed() {
+        assert_eq!(
+            in_a_console_of_its_own("closed handles"),
+            "stdin closed but still set, stdout closed but still set, stderr closed but still set; starting a program: ok"
+        );
     }
 }

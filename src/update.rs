@@ -213,8 +213,7 @@ pub fn run_installer(path: &Path, relaunch: bool) -> anyhow::Result<()> {
     if relaunch {
         command.arg("/relaunch=1");
     }
-    command.spawn().with_context(|| format!("could not start {}", path.display()))?;
-    Ok(())
+    crate::platform::spawn_without_stdio(&mut command).with_context(|| format!("could not start {}", path.display()))
 }
 
 #[cfg(test)]
