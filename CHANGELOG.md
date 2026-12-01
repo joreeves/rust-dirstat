@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-01
+
 ### Fixed
 
 - Clicking **Update** no longer fails now and then with "could not start …-setup.exe: The
@@ -126,7 +128,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/joreeves/rust-dirstat/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/joreeves/rust-dirstat/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/joreeves/rust-dirstat/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/joreeves/rust-dirstat/compare/v0.4.0...v0.5.0
