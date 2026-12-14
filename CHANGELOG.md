@@ -6,6 +6,20 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The treemap now follows its panel while you resize it, instead of stretching the old image
+  and redrawing after you stop:
+  - It used to wait until the size had been still for 150 ms before drawing again. That wait
+    is gone.
+  - Drawing again is much faster, so it keeps up. For a folder with 630,000 files it took
+    about 160 ms and now takes about 25 ms (on a 64-core machine; part of the gain comes from
+    drawing on all cores, so it is smaller with fewer).
+  - The same goes for resizing the window, and zooming in and out is quicker too.
+
+  The image itself is unchanged. To do this, rust-dirstat keeps a compact copy of the sizes
+  next to the scan results, which takes about 24 bytes of memory per file and folder.
+
 ## [0.6.2] - 2026-12-14
 
 ### Fixed

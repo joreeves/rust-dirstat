@@ -2,7 +2,6 @@
 //! selection, zoom and the context menu on top of it.
 
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
@@ -13,7 +12,7 @@ use super::actions::{Action, context_menu};
 use super::{View, diff_view};
 use crate::diff::Diff;
 use crate::model::{NodeId, Tree};
-use crate::treemap::{self, Layout, Paint};
+use crate::treemap::{self, Layout, Outline, Paint};
 use crate::util::{format_count, format_size, percent};
 
 /// What the treemap shows: a scan, colored by file type, or a comparison, where tile areas are
@@ -46,6 +45,7 @@ struct Key {
 
 struct Rendered {
     key: Key,
+    outline: Arc<Outline>,
     layout: Arc<Layout>,
     image: ColorImage,
 }
@@ -57,7 +57,10 @@ pub struct TreemapView {
     layout: Option<Arc<Layout>>,
     shown: Option<Key>,
     pending: Option<mpsc::Receiver<Rendered>>,
-    wanted: Option<(Key, Instant)>,
+    /// The tree's sizes as the layout wants them, and the generation they were taken at. Kept
+    /// so that a new size or zoom only needs a new layout, which is quick enough to follow a
+    /// resize as it happens.
+    outline: Option<(u64, Arc<Outline>)>,
     /// Bumped whenever the tree changes.
     generation: u64,
     context_node: Option<NodeId>,
@@ -107,6 +110,24 @@ impl TreemapView {
     #[cfg(test)]
     pub(crate) fn shown_highlight(&self) -> Option<Option<u32>> {
         self.shown.map(|k| k.highlight)
+    }
+
+    /// True while an image is being rendered.
+    #[cfg(test)]
+    pub(crate) fn is_rendering(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The size in pixels of the image on screen.
+    #[cfg(test)]
+    pub(crate) fn shown_size(&self) -> Option<[usize; 2]> {
+        self.shown.map(|k| k.size)
+    }
+
+    /// The outline the image on screen was laid out from.
+    #[cfg(test)]
+    pub(crate) fn outline(&self) -> Option<Arc<Outline>> {
+        self.outline.as_ref().map(|(_, outline)| outline.clone())
     }
 
     /// True once the image on screen is current and rooted at `zoom`.
@@ -261,6 +282,7 @@ fn receive(tm: &mut TreemapView, ctx: &egui::Context) {
                 None => tm.texture = Some(ctx.load_texture("treemap", r.image, TextureOptions::NEAREST)),
             }
             tm.layout = Some(r.layout);
+            tm.outline = Some((r.key.generation, r.outline));
             tm.shown = Some(r.key);
             tm.pending = None;
         }
@@ -269,36 +291,24 @@ fn receive(tm: &mut TreemapView, ctx: &egui::Context) {
     }
 }
 
-/// Starts a render for `key` unless one is running; resizes are debounced.
+/// Starts a render for `key` unless that is what's shown or a render is running. (A running one
+/// asks for a new frame when it's done, and that frame starts the next: while the panel is being
+/// resized, one render follows the other.)
 fn request(tm: &mut TreemapView, source: &Source, key: Key, background: Color32, ctx: &egui::Context) {
-    if tm.shown == Some(key) {
+    if tm.shown == Some(key) || tm.pending.is_some() {
         return;
     }
-    let now = Instant::now();
-    let since = match tm.wanted {
-        Some((k, t)) if k == key => now.duration_since(t),
-        _ => {
-            tm.wanted = Some((key, now));
-            Duration::ZERO
-        }
-    };
-    let resize_only = tm.shown.is_some_and(|s| {
-        s.zoom == key.zoom && s.generation == key.generation && s.dark == key.dark && s.highlight == key.highlight
-    });
-    let delay = if resize_only { Duration::from_millis(150) } else { Duration::ZERO };
-    if tm.pending.is_none() && since >= delay {
-        // Only the highlight changed: draw the same layout again.
-        let same_layout = tm.shown.is_some_and(|s| Key { highlight: key.highlight, ..s } == key);
-        let layout = tm.layout.clone().filter(|_| same_layout);
-        tm.pending = Some(spawn_render(source.clone(), key, layout, background, ctx.clone()));
-    } else {
-        ctx.request_repaint_after(delay.saturating_sub(since).max(Duration::from_millis(16)));
-    }
+    // Only the highlight changed: draw the same layout again.
+    let same_layout = tm.shown.is_some_and(|s| Key { highlight: key.highlight, ..s } == key);
+    let layout = tm.layout.clone().filter(|_| same_layout);
+    let outline = tm.outline.as_ref().filter(|(generation, _)| *generation == key.generation).map(|(_, outline)| outline.clone());
+    tm.pending = Some(spawn_render(source.clone(), key, outline, layout, background, ctx.clone()));
 }
 
 fn spawn_render(
     source: Source,
     key: Key,
+    outline: Option<Arc<Outline>>,
     layout: Option<Arc<Layout>>,
     background: Color32,
     ctx: egui::Context,
@@ -308,7 +318,8 @@ fn spawn_render(
         .name("treemap".into())
         .spawn(move || {
             let [w, h] = key.size;
-            let layout = layout.unwrap_or_else(|| Arc::new(treemap::layout(source.tree(), key.zoom, w as f32, h as f32)));
+            let outline = outline.unwrap_or_else(|| Arc::new(Outline::new(source.tree())));
+            let layout = layout.unwrap_or_else(|| Arc::new(outline.layout(source.tree(), key.zoom, w as f32, h as f32)));
             let pixels = match &source {
                 Source::Scan(tree) => treemap::render(&layout, tree, w, h, background, key.highlight),
                 // Here the highlight is a status: light up the files that differ that way.
@@ -319,7 +330,7 @@ fn spawn_render(
                 }),
             };
             let image = ColorImage::new([w, h], pixels);
-            let _ = tx.send(Rendered { key, layout, image });
+            let _ = tx.send(Rendered { key, outline, layout, image });
             ctx.request_repaint();
         })
         .expect("failed to spawn treemap thread");

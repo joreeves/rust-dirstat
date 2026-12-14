@@ -1301,3 +1301,38 @@ fn the_comparison_table_has_the_same_column_lines() {
     assert_close(&columns::shown(&h.ctx, "diff").widths[1..], &[85.0, 85.0, 90.0, 150.0], "default widths");
     every_line_follows_the_pointer(&mut h, "diff", "Name");
 }
+
+#[test]
+fn the_treemap_is_drawn_again_as_soon_as_its_size_changes() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    let before = h.state().treemap.shown_size().unwrap();
+    let outline = h.state().treemap.outline().unwrap();
+    // A new size starts a new image in the very next frame, without waiting for the resizing
+    // to come to rest.
+    h.set_size(egui::vec2(1000.0, 700.0));
+    h.step();
+    assert!(h.state().treemap.is_rendering());
+    wait(&mut h, "treemap at the new size", scanned);
+    // (The panel keeps its height when the window changes, so only the width is new.)
+    let after = h.state().treemap.shown_size().unwrap();
+    assert!(after[0] < before[0], "{before:?} then {after:?}");
+    // And again for the next size, as often as it changes.
+    h.set_size(egui::vec2(1100.0, 760.0));
+    h.step();
+    assert!(h.state().treemap.is_rendering());
+    wait(&mut h, "treemap at the next size", scanned);
+    assert!(h.state().treemap.shown_size().unwrap()[0] > after[0]);
+    // The tree is the same, so its outline is too: only the layout and the image are new. The
+    // same goes for zooming in.
+    let alpha = node_named(h.state(), "alpha_dir");
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::Zoom(alpha), &ctx);
+    wait(&mut h, "zoomed treemap", |app| app.treemap.is_showing(alpha));
+    assert!(Arc::ptr_eq(&outline, &h.state().treemap.outline().unwrap()));
+    // A changed tree gets a new one.
+    h.state_mut().treemap.invalidate();
+    h.step();
+    wait(&mut h, "treemap of the changed tree", scanned);
+    assert!(!Arc::ptr_eq(&outline, &h.state().treemap.outline().unwrap()));
+}
