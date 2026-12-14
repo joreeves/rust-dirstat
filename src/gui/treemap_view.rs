@@ -118,6 +118,12 @@ impl TreemapView {
         self.pending.is_some()
     }
 
+    /// Which state of the tree the image on screen shows (`None` before the first image).
+    #[cfg(test)]
+    pub(crate) fn shown_generation(&self) -> Option<u64> {
+        self.shown.map(|k| k.generation)
+    }
+
     /// The size in pixels of the image on screen.
     #[cfg(test)]
     pub(crate) fn shown_size(&self) -> Option<[usize; 2]> {

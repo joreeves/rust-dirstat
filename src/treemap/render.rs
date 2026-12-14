@@ -1,5 +1,7 @@
 //! CPU cushion shading of a [`Layout`] into an RGBA pixel buffer.
 
+use std::sync::OnceLock;
+
 use eframe::egui::Color32;
 use rayon::prelude::*;
 
@@ -48,9 +50,24 @@ pub fn render_with(
     background: Color32,
     paint: impl Fn(&LayoutItem) -> Paint + Sync,
 ) -> Vec<Color32> {
-    // A few strips per core, so that one with more to draw doesn't hold the others up.
-    let strip = height.div_ceil(rayon::current_num_threads() * 4).max(MIN_STRIP);
-    render_in_strips(layout, width, height, background, strip, paint)
+    let draw = || {
+        // A few strips per core, so that one with more to draw doesn't hold the others up.
+        let strip = height.div_ceil(rayon::current_num_threads() * 4).max(MIN_STRIP);
+        render_in_strips(layout, width, height, background, strip, &paint)
+    };
+    match workers() {
+        Some(workers) => workers.install(draw),
+        None => draw(),
+    }
+}
+
+/// The threads that draw the image. They are the treemap's own: rayon's shared threads are
+/// busy for as long as a scan runs, and work handed to them from outside waits until they have
+/// nothing left of their own, so the treemap would get no image until the scan was over.
+/// (`None` if the threads couldn't be started; then the shared ones have to do.)
+fn workers() -> Option<&'static rayon::ThreadPool> {
+    static WORKERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    WORKERS.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("treemap-{i}")).build().ok()).as_ref()
 }
 
 /// Strips are at least this many rows high: lower ones only add tiles that have to be cut up.
@@ -205,5 +222,42 @@ mod tests {
             assert!(render_with(&lay, 97, 61, bg, paint) == whole);
         }
         assert!(render_with(&lay, 0, 0, bg, |_| unreachable!()).is_empty());
+    }
+
+    #[test]
+    fn an_image_is_drawn_while_the_shared_threads_are_busy() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::{Duration, Instant};
+
+        // Keep every one of rayon's shared threads busy, as a scan does for as long as it runs.
+        let (busy, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let threads = rayon::current_num_threads();
+        for _ in 0..threads {
+            let (busy, release) = (busy.clone(), release.clone());
+            rayon::spawn(move || {
+                busy.fetch_add(1, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        let start = Instant::now();
+        while busy.load(Ordering::SeqCst) < threads && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let all_busy = busy.load(Ordering::SeqCst) == threads;
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let file = |n: &str, s: u64| ScanNode { name: n.into(), size: s, flags: 0, children: vec![] };
+            let t = Tree::from_scan("R:\\", ScanNode { name: "R".into(), size: 0, flags: flags::DIR, children: vec![file("a.bin", 300), file("b.txt", 100)] });
+            let lay = layout(&t, t.root(), 64.0, 32.0);
+            let _ = tx.send(render(&lay, &t, 64, 32, Color32::BLACK, None).len());
+        });
+        let drawn = rx.recv_timeout(Duration::from_secs(10));
+        release.store(true, Ordering::SeqCst);
+        assert!(all_busy, "the shared threads were never all busy");
+        assert_eq!(drawn, Ok(64 * 32), "the image waited for the shared threads");
     }
 }

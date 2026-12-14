@@ -1137,6 +1137,8 @@ fn live_scan_cost() {
         .build_eframe(move |cc| App::new(cc, vec![dir], Method::Walk));
     let start = Instant::now();
     let (mut times, mut first_shown) = (Vec::new(), None);
+    // When the treemap first had an image, and how many different ones it showed.
+    let (mut first_image, mut images, mut last_image) = (None, 0, None);
     while h.state().scan.is_some() {
         let frame = Instant::now();
         h.step();
@@ -1145,6 +1147,12 @@ fn live_scan_cost() {
         times.push(frame.elapsed().as_secs_f64() * 1000.0);
         if first_shown.is_none() && h.state().loaded.as_ref().is_some_and(|l| !l.tree.node(l.tree.root()).children.is_empty()) {
             first_shown = Some(start.elapsed());
+        }
+        let image = h.state().treemap.shown_generation();
+        if image.is_some() && image != last_image {
+            first_image.get_or_insert(start.elapsed());
+            images += 1;
+            last_image = image;
         }
         // The real window draws a frame about every 16 ms while a scan runs.
         std::thread::sleep(Duration::from_millis(16).saturating_sub(frame.elapsed()));
@@ -1155,6 +1163,10 @@ fn live_scan_cost() {
     println!("{} files, {} folders, {}", format_count(root.files), format_count(root.dirs), format_size(root.size));
     println!("first shown after {:.2} s", first_shown.unwrap_or(total).as_secs_f64());
     println!("scan took {:.2} s; the window had it all after {:.2} s", t.info.elapsed.as_secs_f64(), total.as_secs_f64());
+    match first_image {
+        Some(at) => println!("treemap: first image after {:.2} s, {images} images while scanning", at.as_secs_f64()),
+        None => println!("treemap: no image while scanning"),
+    }
     times.sort_by(f64::total_cmp);
     let at = |q: usize| times[(times.len() * q / 100).min(times.len() - 1)];
     let avg = times.iter().sum::<f64>() / times.len() as f64;
