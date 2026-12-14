@@ -16,6 +16,7 @@ A WinDirStat-style disk usage analyzer for Windows, written in Rust. It scans dr
 - **Several drives at once.** Select drives and scan them together into one combined view.
 - **Compare two drives or folders**, such as a disk and its backup. You see what is only on one side and what differs in size.
 - **Linked views.** Clicking a tile selects it in the tree, and the reverse. Double-click a tile to zoom into it. Click a file type to highlight its tiles.
+- **Adjustable columns.** Drag the line between two columns to move it. Double-click a line to get the default widths back.
 - **File actions** (right-click): Open, Reveal in Explorer, Copy path, Rescan folder, Move to Recycle Bin.
 - **Export** to CSV or JSON, from the window or the command line.
 - **Command-line mode** for scripts: a text report of the largest folders, files and file types.
@@ -209,7 +210,7 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/scan/assemble.rs` | Builds the tree from what a running scan reports, placing several drives side by side. The window uses it to show a scan while it runs |
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into the tree. |
 | `src/treemap/` | Squarified layout and van Wijk cushion shading into an RGBA buffer |
-| `src/gui/` | eframe app; the treemap is rendered on a background thread and uploaded as a texture |
+| `src/gui/` | eframe app; the treemap is rendered on a background thread and uploaded as a texture. `columns.rs` sizes the tables' columns and moves the lines between them |
 | `src/diff.rs` | Comparing two scans: matches the trees by path into one tree sized by the bytes that differ, with per-item left/right sizes and status |
 | `src/export.rs`, `src/cli.rs` | CSV/JSON writers and the text reports |
 | `src/update.rs` | Update check against the latest GitHub release; downloads and starts its installer |

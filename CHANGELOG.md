@@ -6,6 +6,19 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Column widths can be changed again. Dragging the line between two columns used to make a
+  column jump to its widest or its narrowest, while the line itself stayed where it was. Now:
+  - The line follows the mouse. The column on one side gets wider and the one on the other
+    side narrower; nothing else moves.
+  - A column that is as narrow as it gets passes the push on to the next column.
+  - Double-clicking a line puts the columns back to their default widths.
+  - This works the same in the folder tree, the comparison table and the file types list
+    (whose columns couldn't be resized before).
+  - Columns no longer have a widest width. If the window gets too narrow for the widths you
+    chose, the columns shrink to fit and get their widths back when there is room again.
+
 ## [0.6.1] - 2026-12-01
 
 ### Fixed

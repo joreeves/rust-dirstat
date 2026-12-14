@@ -1,13 +1,19 @@
 //! The file-type (extension) list. Clicking a row highlights matching tiles in the treemap.
 
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense};
-use egui_extras::{Column, TableBuilder};
+use egui_extras::TableBuilder;
 
 use super::View;
 use super::actions::Action;
+use super::columns::Columns;
 use crate::colors::ext_color;
 use crate::model::Tree;
 use crate::util::{format_count, format_size, percent};
+
+/// Narrowest width of the Extension column.
+const NAME_MIN_WIDTH: f32 = 60.0;
+/// The default and the narrowest width of the columns after Extension: Size, % and Files.
+const COLUMNS: [(f32, f32); 3] = [(72.0, 50.0), (44.0, 34.0), (58.0, 40.0)];
 
 pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
@@ -20,17 +26,17 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
     let total = tree.node(tree.root()).size;
     let rows: Vec<usize> = tree.exts().iter().enumerate().filter(|(_, e)| e.files > 0).map(|(i, _)| i).collect();
     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0;
-    // Extension takes the leftover width; the number columns are fixed and clip. Nothing here
-    // grows with its content, so the panel can be dragged narrower again after widening it.
-    TableBuilder::new(ui)
-        .id_salt("exts")
-        .striped(true)
-        .sense(Sense::click())
-        .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::remainder().at_least(70.0).clip(true))
-        .column(Column::exact(72.0).clip(true))
-        .column(Column::exact(44.0).clip(true))
-        .column(Column::exact(58.0).clip(true))
+    // Extension takes the leftover width; the number columns keep their widths and clip. Nothing
+    // here grows with its content, so the panel can be dragged narrower again after widening it.
+    let columns = Columns::new(ui, "exts", NAME_MIN_WIDTH, &COLUMNS);
+    columns
+        .add_to(
+            TableBuilder::new(ui)
+                .id_salt("exts")
+                .striped(true)
+                .sense(Sense::click())
+                .cell_layout(Layout::left_to_right(Align::Center)),
+        )
         .header(20.0, |mut h| {
             h.col(|ui| {
                 ui.strong("Extension");
@@ -59,6 +65,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
                 }
             });
         });
+    columns.lines(ui);
 }
 
 fn right(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {

@@ -1,6 +1,7 @@
 //! egui front end: drive picker, scan progress, directory tree, file types and treemap.
 
 mod actions;
+mod columns;
 mod diff_view;
 mod ext_view;
 #[cfg(test)]
