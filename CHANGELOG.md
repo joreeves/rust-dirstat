@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-14
+
 ### Fixed
 
 - Column widths can be changed again. Dragging the line between two columns used to make a
@@ -141,7 +143,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/joreeves/rust-dirstat/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/joreeves/rust-dirstat/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/joreeves/rust-dirstat/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/joreeves/rust-dirstat/compare/v0.5.0...v0.5.1
