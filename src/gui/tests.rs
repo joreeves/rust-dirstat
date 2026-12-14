@@ -1160,3 +1160,144 @@ fn live_scan_cost() {
     let avg = times.iter().sum::<f64>() / times.len() as f64;
     println!("{} frames: avg {avg:.2} ms   p95 {:.2} ms   p99 {:.2} ms   max {:.2} ms", times.len(), at(95), at(99), at(100));
 }
+
+/// Drags the line behind column `line` of the table called `table` by `by` points, in a few
+/// steps and with the button held at the end. `header` is one of the table's column headers.
+fn hold_column_line(h: &mut Harness<'_, App>, table: &'static str, header: &str, line: usize, by: f32) -> Pos2 {
+    let y = h.get_all_by_label(header).next().expect("the header").rect().center().y;
+    let from = Pos2::new(columns::shown(&h.ctx, table).lines[line], y);
+    h.hover_at(from);
+    h.run_steps(2);
+    h.drag_at(from);
+    h.run_steps(2);
+    for step in 1..=5 {
+        h.hover_at(from + egui::vec2(by * step as f32 / 5.0, 0.0));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    from + egui::vec2(by, 0.0)
+}
+
+fn drag_column_line(h: &mut Harness<'_, App>, table: &'static str, header: &str, line: usize, by: f32) {
+    let to = hold_column_line(h, table, header, line, by);
+    h.drop_at(to);
+    h.run_steps(3);
+}
+
+fn assert_close(got: &[f32], want: &[f32], what: &str) {
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01), "{what}: got {got:?}, want {want:?}");
+}
+
+/// Every line of `table` goes where it is dragged, and only the columns on its two sides change.
+fn every_line_follows_the_pointer(h: &mut Harness<'_, App>, table: &'static str, header: &str) {
+    let lines = columns::shown(&h.ctx, table).lines.len();
+    for line in 0..lines {
+        for by in [-8.0, 8.0] {
+            let before = columns::shown(&h.ctx, table);
+            drag_column_line(h, table, header, line, by);
+            let after = columns::shown(&h.ctx, table);
+            let mut lines = before.lines.clone();
+            lines[line] += by;
+            assert_close(&after.lines, &lines, &format!("{table}: lines after dragging line {line} by {by}"));
+            let mut widths = before.widths.clone();
+            widths[line] += by;
+            widths[line + 1] -= by;
+            assert_close(&after.widths, &widths, &format!("{table}: widths after dragging line {line} by {by}"));
+        }
+    }
+}
+
+#[test]
+fn a_column_line_goes_where_it_is_dragged() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    // Name, % of parent, Size, Files, Folders: Name has what the others leave.
+    let at_first = columns::shown(&h.ctx, "tree");
+    assert_close(&at_first.widths[1..], &[120.0, 85.0, 80.0, 70.0], "default widths");
+    every_line_follows_the_pointer(&mut h, "tree", "Name");
+    every_line_follows_the_pointer(&mut h, "exts", "Extension");
+
+    // Further than the next column can give: Size (85) stops at its narrowest (60), then Files
+    // (80, narrowest 50) gives the rest.
+    let to = hold_column_line(&mut h, "tree", "Name", 1, 40.0);
+    let pushed = columns::shown(&h.ctx, "tree");
+    assert_close(&pushed.widths[1..], &[160.0, 60.0, 65.0, 70.0], "pushed");
+    assert_close(&[pushed.lines[1], pushed.lines[2], pushed.lines[3]], &[at_first.lines[1] + 40.0, at_first.lines[2] + 15.0, at_first.lines[3]], "pushed lines");
+    // Much further than there is: the line stops when everything ahead is at its narrowest.
+    h.hover_at(to + egui::vec2(400.0, 0.0));
+    h.run_steps(3);
+    assert_close(&columns::shown(&h.ctx, "tree").widths[1..], &[195.0, 60.0, 50.0, 50.0], "stopped");
+    // Going back in the same drag gives the pushed columns their widths back.
+    h.hover_at(to + egui::vec2(-30.0, 0.0));
+    h.run_steps(3);
+    assert_close(&columns::shown(&h.ctx, "tree").widths, &{
+        let mut w = at_first.widths.clone();
+        w[1] += 10.0;
+        w[2] -= 10.0;
+        w
+    }, "back");
+    // To the left, the same the other way round: 100 left of where the drag began, % of parent
+    // (120, narrowest 60) gives 60 and Name the other 40.
+    h.hover_at(to + egui::vec2(-140.0, 0.0));
+    h.run_steps(3);
+    let left = columns::shown(&h.ctx, "tree");
+    assert_close(&left.widths, &[at_first.widths[0] - 40.0, 60.0, 185.0, 80.0, 70.0], "to the left");
+    h.drop_at(to + egui::vec2(-140.0, 0.0));
+    h.run_steps(3);
+    assert_close(&columns::shown(&h.ctx, "tree").widths, &left.widths, "kept after letting go");
+    // The File types panel may not cover what the columns were given.
+    assert_eq!(view(h.state()).tree_min_width, 140.0 + 60.0 + 185.0 + 80.0 + 70.0 + 48.0);
+
+    // Double-clicking a line puts the defaults back.
+    let y = h.get_by_label("Name").rect().center().y;
+    let line = Pos2::new(columns::shown(&h.ctx, "tree").lines[2], y);
+    click_at(&mut h, line, PointerButton::Primary);
+    click_at(&mut h, line, PointerButton::Primary);
+    h.run_steps(2);
+    assert_close(&columns::shown(&h.ctx, "tree").widths, &at_first.widths, "after a double-click");
+    assert_eq!(view(h.state()).tree_min_width, tree_view::MIN_WIDTH);
+}
+
+#[test]
+fn columns_give_way_when_the_window_gets_too_narrow_for_them() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    // Make % of parent as wide as it goes, which takes Name down to its narrowest.
+    drag_column_line(&mut h, "tree", "Name", 0, -2000.0);
+    let wide = columns::shown(&h.ctx, "tree");
+    assert_close(&wide.widths[..1], &[140.0], "name at its narrowest");
+    assert!(wide.widths[1] > 300.0, "{:?}", wide.widths);
+    // Where the table's last column ends, and where the File types panel begins.
+    let table_end = |h: &Harness<'_, App>| {
+        let shown = columns::shown(&h.ctx, "tree");
+        shown.lines[3] + shown.widths[4]
+    };
+    let panel_start = |h: &Harness<'_, App>| h.get_by_label("File types").rect().left();
+    assert!(table_end(&h) < panel_start(&h));
+    // In a window too narrow for those widths, the columns shrink so that the table still ends
+    // inside its panel...
+    h.set_size(egui::vec2(700.0, 800.0));
+    h.run_steps(4);
+    let narrow = columns::shown(&h.ctx, "tree");
+    assert!(table_end(&h) < panel_start(&h), "table ends at {}, panel starts at {}: {:?}", table_end(&h), panel_start(&h), narrow.widths);
+    assert!(narrow.widths[1] < wide.widths[1] - 100.0 && narrow.widths[0] >= 140.0, "{:?}", narrow.widths);
+    // ...and get their widths back with the room. (Name gets more than before: the File types
+    // panel was squeezed too, and stays as narrow as it was made.)
+    h.set_size(egui::vec2(1200.0, 800.0));
+    h.run_steps(4);
+    assert_close(&columns::shown(&h.ctx, "tree").widths[1..], &wide.widths[1..], "back at the old size");
+}
+
+#[test]
+fn the_comparison_table_has_the_same_column_lines() {
+    let (a, b) = differing_fixtures();
+    let mut h = idle_harness();
+    fake_drives(&mut h, &[&a.root, &b.root]);
+    h.get_by_label("↔ Compare…").click();
+    h.run_steps(4);
+    h.get_by_label("Compare").click();
+    h.step();
+    wait(&mut h, "comparison", |app| app.compared.is_some() && app.treemap.is_current());
+    assert_close(&columns::shown(&h.ctx, "diff").widths[1..], &[85.0, 85.0, 90.0, 150.0], "default widths");
+    every_line_follows_the_pointer(&mut h, "diff", "Name");
+}

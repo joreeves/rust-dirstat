@@ -2,10 +2,11 @@
 //! and right-click menu for a comparison.
 
 use eframe::egui::{self, Align, Button, Color32, Layout, RichText, Sense};
-use egui_extras::{Column, TableBuilder};
+use egui_extras::TableBuilder;
 
 use super::View;
 use super::actions::Action;
+use super::columns::Columns;
 use super::tree_view::{expander, handle_keys, icon, right};
 use crate::diff::{Diff, Side, Status, format_delta};
 use crate::model::NodeId;
@@ -15,8 +16,11 @@ use crate::util::{format_count, format_size};
 const NAME_MIN_WIDTH: f32 = 140.0;
 /// Room for column spacing, the scroll bar and panel margins.
 const CHROME_WIDTH: f32 = 48.0;
+/// The default and the narrowest width of the columns after Name: Left, Right, Difference and
+/// Status.
+const COLUMNS: [(f32, f32); 4] = [(85.0, 60.0), (85.0, 60.0), (90.0, 60.0), (150.0, 80.0)];
 /// Width the table needs with its default column sizes.
-pub const MIN_WIDTH: f32 = NAME_MIN_WIDTH + 85.0 + 85.0 + 90.0 + 150.0 + CHROME_WIDTH;
+pub const MIN_WIDTH: f32 = NAME_MIN_WIDTH + COLUMNS[0].0 + COLUMNS[1].0 + COLUMNS[2].0 + COLUMNS[3].0 + CHROME_WIDTH;
 
 /// The statuses listed in the summary (folders are never "Contents differ" leaves).
 const SUMMARY: [Status; 5] = [Status::OnlyLeft, Status::OnlyRight, Status::LargerLeft, Status::LargerRight, Status::Same];
@@ -58,22 +62,18 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
         None
     };
     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0;
-    let mut table = TableBuilder::new(ui)
-        .id_salt("diff")
-        .striped(true)
-        .resizable(true)
-        .animate_scrolling(false)
-        .sense(Sense::click())
-        .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::remainder().at_least(NAME_MIN_WIDTH).clip(true).resizable(false))
-        .column(Column::initial(85.0).range(60.0..=200.0).clip(true))
-        .column(Column::initial(85.0).range(60.0..=200.0).clip(true))
-        .column(Column::initial(90.0).range(60.0..=200.0).clip(true))
-        .column(Column::initial(150.0).range(80.0..=300.0).clip(true));
+    let columns = Columns::new(ui, "diff", NAME_MIN_WIDTH, &COLUMNS);
+    let mut table = columns.add_to(
+        TableBuilder::new(ui)
+            .id_salt("diff")
+            .striped(true)
+            .animate_scrolling(false)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center)),
+    );
     if let Some(row) = scroll_row {
         table = table.scroll_to_row(row, None);
     }
-    let mut needed_width = view.tree_min_width;
     table
         .header(22.0, |mut header| {
             header.col(|ui| {
@@ -87,7 +87,6 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
             });
         })
         .body(|body| {
-            needed_width = NAME_MIN_WIDTH + body.widths().iter().skip(1).sum::<f32>() + CHROME_WIDTH;
             body.rows(row_height, view.rows.len(), |mut row| {
                 let (id, depth) = view.rows[row.index()];
                 let n = tree.node(id);
@@ -146,7 +145,8 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
                 response.context_menu(|ui| context_menu(ui, diff, id, actions));
             });
         });
-    view.tree_min_width = needed_width;
+    view.tree_min_width = columns.chosen_width() + CHROME_WIDTH;
+    columns.lines(ui);
 }
 
 /// The side panel: both locations, totals per kind of difference (click one to highlight it in

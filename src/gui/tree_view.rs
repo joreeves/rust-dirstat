@@ -1,10 +1,11 @@
 //! The directory tree table (virtualized: only visible rows are laid out).
 
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, RichText, Sense};
-use egui_extras::{Column, TableBuilder};
+use egui_extras::TableBuilder;
 
 use super::View;
 use super::actions::{Action, context_menu};
+use super::columns::Columns;
 use crate::model::{Node, NodeId, Tree};
 use crate::util::{format_count, format_size};
 
@@ -22,9 +23,12 @@ const LEVEL_COLORS: [Color32; 6] = [
 const NAME_MIN_WIDTH: f32 = 140.0;
 /// Room for column spacing, the scroll bar and panel margins.
 const CHROME_WIDTH: f32 = 48.0;
+/// The default and the narrowest width of the columns after Name: % of parent, Size, Files and
+/// Folders.
+const COLUMNS: [(f32, f32); 4] = [(120.0, 60.0), (85.0, 60.0), (80.0, 50.0), (70.0, 50.0)];
 /// Width the tree table needs with its default column sizes (keeps the File types panel from
 /// covering it).
-pub const MIN_WIDTH: f32 = NAME_MIN_WIDTH + 120.0 + 85.0 + 80.0 + 70.0 + CHROME_WIDTH;
+pub const MIN_WIDTH: f32 = NAME_MIN_WIDTH + COLUMNS[0].0 + COLUMNS[1].0 + COLUMNS[2].0 + COLUMNS[3].0 + CHROME_WIDTH;
 
 pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<Action>) {
     if view.rows_dirty {
@@ -38,25 +42,21 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
     };
     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0;
 
-    // Name takes whatever width is left; the other columns have fixed (user-resizable) widths
+    // Name takes whatever width is left. The other columns keep the widths the user gave them
     // and clip, so they never grow on their own and the table always fits its panel.
-    let mut table = TableBuilder::new(ui)
-        .id_salt("tree")
-        .striped(true)
-        .resizable(true)
-        .animate_scrolling(false)
-        .sense(Sense::click())
-        .cell_layout(Layout::left_to_right(Align::Center))
-        .column(Column::remainder().at_least(NAME_MIN_WIDTH).clip(true).resizable(false))
-        .column(Column::initial(120.0).range(60.0..=300.0).clip(true))
-        .column(Column::initial(85.0).range(60.0..=200.0).clip(true))
-        .column(Column::initial(80.0).range(50.0..=200.0).clip(true))
-        .column(Column::initial(70.0).range(50.0..=200.0).clip(true));
+    let columns = Columns::new(ui, "tree", NAME_MIN_WIDTH, &COLUMNS);
+    let mut table = columns.add_to(
+        TableBuilder::new(ui)
+            .id_salt("tree")
+            .striped(true)
+            .animate_scrolling(false)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center)),
+    );
     if let Some(row) = scroll_row {
         // Instant, and only as far as needed (no movement if the row is already visible).
         table = table.scroll_to_row(row, None);
     }
-    let mut needed_width = view.tree_min_width;
     table
         .header(22.0, |mut header| {
             header.col(|ui| {
@@ -70,7 +70,6 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
             header.col(|ui| right(ui, RichText::new("Folders").strong()));
         })
         .body(|body| {
-            needed_width = NAME_MIN_WIDTH + body.widths().iter().skip(1).sum::<f32>() + CHROME_WIDTH;
             body.rows(row_height, view.rows.len(), |mut row| {
                 let (id, depth) = view.rows[row.index()];
                 let n = tree.node(id);
@@ -122,7 +121,8 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                 response.context_menu(|ui| context_menu(ui, tree, id, view.scanning, actions));
             });
         });
-    view.tree_min_width = needed_width;
+    view.tree_min_width = columns.chosen_width() + CHROME_WIDTH;
+    columns.lines(ui);
 }
 
 /// The icon shown before a node's name.
