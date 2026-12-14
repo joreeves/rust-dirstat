@@ -106,64 +106,174 @@ impl Layout {
     }
 }
 
-/// Lays out the subtree of `root` in a `width` x `height` pixel area.
-pub fn layout(tree: &Tree, root: NodeId, width: f32, height: f32) -> Layout {
-    let mut items = Vec::new();
-    if width < 1.0 || height < 1.0 || tree.node(root).removed {
-        return Layout { items, width, height };
-    }
-    let rect = Rect::new(0.0, 0.0, width, height);
-    let mut surface = [0.0; 4];
-    add_ridge(&mut surface, rect, CUSHION_HEIGHT);
-    items.push(LayoutItem {
-        rect,
-        node: root,
-        first_child: 0,
-        child_count: 0,
-        surface,
-        color_ext: leaf_color(tree, root),
-        depth: 0,
-    });
+/// What a layout needs to know about a tree, copied out of it once: every item that has a size,
+/// with the items of one folder next to each other.
+///
+/// Laying out straight from the tree means looking up every item in it, and for a big tree
+/// most of the time goes into waiting for memory. From an outline a layout is only arithmetic
+/// over a few plain lists, which is fast enough to do again for every frame while the treemap is
+/// being resized. An outline is good for as long as the tree doesn't change, whatever part of it
+/// is shown and at whatever size.
+#[derive(Clone, Debug, Default)]
+pub struct Outline {
+    /// The tree's node for each item. Item 0 is the root.
+    nodes: Vec<NodeId>,
+    /// Each item's size, as the layout wants it.
+    sizes: Vec<f64>,
+    /// A folder's items with a size are at `first_child..first_child + child_count`, in the
+    /// tree's order (largest first).
+    first_child: Vec<u32>,
+    child_count: Vec<u32>,
+    /// The file type that colors the item's tile when it isn't split: its own or, for a
+    /// folder, that of its largest file.
+    colors: Vec<u32>,
+}
 
-    let mut values = Vec::new();
-    let mut rects = Vec::new();
-    let mut i = 0;
-    while i < items.len() {
-        let it = items[i];
-        i += 1;
-        let node = tree.node(it.node);
-        if !node.is_dir() || node.size == 0 || it.rect.area() < MIN_SUBDIVIDE_AREA {
-            continue;
-        }
-        // Children are sorted largest first, so the empty ones come last.
-        let kids: Vec<NodeId> = node.children.iter().copied().filter(|&c| tree.node(c).size > 0).collect();
-        if kids.is_empty() {
-            continue;
-        }
-        values.clear();
-        values.extend(kids.iter().map(|&c| tree.node(c).size as f64));
-        rects.clear();
-        squarify(&values, it.rect, &mut rects);
+/// Stands in for a folder's color while the outline is built.
+const UNSETTLED: u32 = NO_EXT - 1;
 
-        let h = CUSHION_HEIGHT * CUSHION_SCALE.powi(i32::from(it.depth) + 1);
-        let first = items.len() as u32;
-        for (&kid, r) in kids.iter().zip(&rects) {
-            let mut s = it.surface;
-            add_ridge(&mut s, *r, h);
-            items.push(LayoutItem {
-                rect: *r,
-                node: kid,
-                first_child: 0,
-                child_count: 0,
-                surface: s,
-                color_ext: leaf_color(tree, kid),
-                depth: it.depth + 1,
+impl Outline {
+    pub fn new(tree: &Tree) -> Self {
+        let mut o = Outline::default();
+        // For each item: its children in the tree, kept from when the item was added so that
+        // nothing is looked up twice. And the file type it passes up to the folder it is first
+        // in: a folder is colored like its largest file, which is found by following the first
+        // item down.
+        let mut children: Vec<&[NodeId]> = Vec::new();
+        let mut passed_up: Vec<u32> = Vec::new();
+        let add = |o: &mut Outline, id: NodeId| -> (&[NodeId], u32) {
+            let n = tree.node(id);
+            o.nodes.push(id);
+            o.sizes.push(n.size as f64);
+            o.first_child.push(0);
+            o.child_count.push(0);
+            o.colors.push(if n.is_dir() {
+                UNSETTLED
+            } else if n.is_file() {
+                n.ext
+            } else {
+                NO_EXT
             });
+            // An empty folder is drawn like a file: it has no items to give tiles to.
+            let children: &[NodeId] = if n.is_dir() && n.size > 0 { &n.children } else { &[] };
+            (children, if n.is_dir() { UNSETTLED } else { n.ext })
+        };
+        let (kids, up) = add(&mut o, tree.root());
+        children.push(kids);
+        passed_up.push(up);
+        let mut i = 0;
+        while i < o.nodes.len() {
+            let first = o.nodes.len();
+            let kids = children[i];
+            for &child in kids {
+                if tree.node(child).size > 0 {
+                    let (kids, up) = add(&mut o, child);
+                    children.push(kids);
+                    passed_up.push(up);
+                }
+            }
+            o.first_child[i] = first as u32;
+            o.child_count[i] = (o.nodes.len() - first) as u32;
+            // A folder's first item is the next one here, unless that has no size (or the
+            // folder is empty). Then the tree has to be asked.
+            let first_is_here = kids.first().is_some_and(|&c| o.nodes.get(first) == Some(&c));
+            if passed_up[i] == UNSETTLED && !first_is_here {
+                passed_up[i] = tree.dominant_ext(o.nodes[i]);
+            }
+            i += 1;
         }
-        items[i - 1].first_child = first;
-        items[i - 1].child_count = rects.len() as u32;
+        // Items come after the folder they are in, so going backwards every folder finds its
+        // first item settled.
+        for i in (0..o.nodes.len()).rev() {
+            if passed_up[i] == UNSETTLED {
+                passed_up[i] = passed_up[o.first_child[i] as usize];
+            }
+            if o.colors[i] == UNSETTLED {
+                o.colors[i] = passed_up[i];
+            }
+        }
+        o
     }
-    Layout { items, width, height }
+
+    /// Where `id` is in the outline, if it has a size (the root always is).
+    fn find(&self, tree: &Tree, id: NodeId) -> Option<usize> {
+        let mut at = 0;
+        for &want in &tree.ancestry(id)[1..] {
+            let first = self.first_child[at] as usize;
+            let items = &self.nodes[first..first + self.child_count[at] as usize];
+            at = first + items.iter().position(|&n| n == want)?;
+        }
+        Some(at)
+    }
+
+    /// Lays out the subtree of `root` in a `width` x `height` pixel area. `tree` is the tree
+    /// this outline was made from.
+    pub fn layout(&self, tree: &Tree, root: NodeId, width: f32, height: f32) -> Layout {
+        let mut items = Vec::new();
+        if width < 1.0 || height < 1.0 || tree.node(root).removed {
+            return Layout { items, width, height };
+        }
+        let rect = Rect::new(0.0, 0.0, width, height);
+        let mut surface = [0.0; 4];
+        add_ridge(&mut surface, rect, CUSHION_HEIGHT);
+        let at = self.find(tree, root);
+        items.push(LayoutItem {
+            rect,
+            node: root,
+            first_child: 0,
+            child_count: 0,
+            surface,
+            color_ext: at.map_or_else(|| leaf_color(tree, root), |at| self.colors[at]),
+            depth: 0,
+        });
+        // Where each tile's item is in the outline. (Something without a size has no items.)
+        let mut places: Vec<u32> = at.map(|at| at as u32).into_iter().collect();
+        // Everything inside an item comes after it in the outline. Making room for all of that
+        // at once saves moving the tiles each time the list grows.
+        let room = at.map_or(0, |at| self.nodes.len() - at);
+        items.reserve(room);
+        places.reserve(room);
+
+        let mut rects = Vec::new();
+        let mut i = 0;
+        while i < places.len() {
+            let it = items[i];
+            let place = places[i] as usize;
+            i += 1;
+            let count = self.child_count[place] as usize;
+            if count == 0 || it.rect.area() < MIN_SUBDIVIDE_AREA {
+                continue;
+            }
+            let kids = self.first_child[place] as usize..self.first_child[place] as usize + count;
+            rects.clear();
+            squarify(&self.sizes[kids.clone()], it.rect, &mut rects);
+
+            let h = CUSHION_HEIGHT * CUSHION_SCALE.powi(i32::from(it.depth) + 1);
+            items[i - 1].first_child = items.len() as u32;
+            items[i - 1].child_count = count as u32;
+            for (kid, r) in kids.zip(&rects) {
+                let mut s = it.surface;
+                add_ridge(&mut s, *r, h);
+                items.push(LayoutItem {
+                    rect: *r,
+                    node: self.nodes[kid],
+                    first_child: 0,
+                    child_count: 0,
+                    surface: s,
+                    color_ext: self.colors[kid],
+                    depth: it.depth + 1,
+                });
+                places.push(kid as u32);
+            }
+        }
+        Layout { items, width, height }
+    }
+}
+
+/// Lays out the subtree of `root` in a `width` x `height` pixel area. (For more than one layout
+/// of the same tree, make an [`Outline`] and keep it.)
+pub fn layout(tree: &Tree, root: NodeId, width: f32, height: f32) -> Layout {
+    Outline::new(tree).layout(tree, root, width, height)
 }
 
 fn leaf_color(tree: &Tree, id: NodeId) -> u32 {
@@ -384,5 +494,57 @@ mod tests {
         let (idx, exact) = lay.find(&t, named(&t, "d1.bin")).unwrap();
         assert_eq!((lay.items[idx].node, exact), (dot, false));
         assert!(lay.items[idx].is_leaf());
+    }
+
+    #[test]
+    fn one_outline_serves_every_zoom_and_size() {
+        let t = tree();
+        let outline = Outline::new(&t);
+        // Everything with a size: the root, d, a.mp4 and the 5,001 files in d.
+        assert_eq!(outline.nodes.len(), 3 + 5001);
+        let same = |a: &Layout, b: &Layout| {
+            let key = |l: &Layout| l.items.iter().map(|i| (i.node, i.rect, i.surface, i.color_ext, i.first_child, i.child_count, i.depth)).collect::<Vec<_>>();
+            (a.width, a.height) == (b.width, b.height) && key(a) == key(b)
+        };
+        for zoom in [t.root(), named(&t, "d"), named(&t, "huge.bin"), named(&t, "tiny7.log")] {
+            for (w, h) in [(400.0, 300.0), (37.0, 911.0), (2.0, 1.0)] {
+                assert!(same(&outline.layout(&t, zoom, w, h), &layout(&t, zoom, w, h)), "{} at {w} x {h}", t.node(zoom).name);
+            }
+        }
+        // Something without a size isn't in the outline, and is one empty tile when zoomed into.
+        let zero = outline.layout(&t, named(&t, "zero"), 400.0, 300.0);
+        assert_eq!(zero.items.len(), 1);
+        assert_eq!((zero.items[0].node, zero.items[0].is_leaf()), (named(&t, "zero"), true));
+        // No room, no tiles.
+        assert!(outline.layout(&t, t.root(), 0.5, 300.0).items.is_empty());
+    }
+
+    #[test]
+    fn a_folder_too_small_to_split_has_the_color_of_its_largest_file() {
+        let file = |n: &str, s: u64| ScanNode { name: n.into(), size: s, flags: 0, children: vec![] };
+        let dir = |n: &str, children| ScanNode { name: n.into(), size: 0, flags: flags::DIR, children };
+        let t = Tree::from_scan(
+            "R:\\",
+            dir(
+                "R",
+                vec![
+                    dir("dot", vec![dir("inner", vec![file("d1.iso", 2), file("d2.txt", 1)]), file("d3.log", 1), dir("empty", vec![])]),
+                    file("big.bin", 299_000),
+                ],
+            ),
+        );
+        let ext = |name: &str| t.node(named(&t, name)).ext;
+        let lay = layout(&t, t.root(), 300.0, 100.0);
+        let tile = |name: &str| lay.items[lay.find(&t, named(&t, name)).unwrap().0];
+        assert_eq!((tile("dot").is_leaf(), tile("dot").color_ext), (true, ext("d1.iso")));
+        assert_eq!(tile("big.bin").color_ext, ext("big.bin"));
+        // The same as asking the tree, for folders at every level and for one with nothing in it.
+        let outline = Outline::new(&t);
+        for id in [t.root(), named(&t, "dot"), named(&t, "inner")] {
+            let at = outline.find(&t, id).unwrap();
+            assert_eq!(outline.colors[at], t.dominant_ext(id), "{}", t.node(id).name);
+        }
+        assert_eq!(outline.find(&t, named(&t, "empty")), None);
+        assert_eq!(outline.layout(&t, named(&t, "empty"), 50.0, 50.0).items[0].color_ext, NO_EXT);
     }
 }
