@@ -127,6 +127,9 @@ fn joined(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> String {
 #[derive(Debug)]
 pub struct Assembly {
     multi: bool,
+    /// The folder of a tree that is already there, which a scan of that folder alone fills
+    /// (see [`Self::within`]).
+    within: Option<NodeId>,
     /// The node of each folder key, or [`UNKNOWN`].
     folders: Vec<NodeId>,
     /// Per location, its node and path once its scan has reported a top folder.
@@ -150,6 +153,7 @@ impl Assembly {
         };
         let assembly = Self {
             multi,
+            within: None,
             folders: Vec::new(),
             roots: vec![None; paths.len()],
             done: Vec::new(),
@@ -157,6 +161,13 @@ impl Assembly {
             unreadable: 0,
         };
         (tree, assembly)
+    }
+
+    /// What fills `folder` of a tree that is already there, from a scan of that folder alone
+    /// (to read it again). Empty the folder first, with [`Tree::empty`]: its contents are added
+    /// to whatever it holds, and everything around it stays as it is.
+    pub fn within(folder: NodeId) -> Self {
+        Self { multi: false, within: Some(folder), folders: Vec::new(), roots: vec![None], done: Vec::new(), skipped: Vec::new(), unreadable: 0 }
     }
 
     fn set_folder(&mut self, key: u32, node: NodeId) {
@@ -172,7 +183,9 @@ impl Assembly {
     pub fn apply(&mut self, tree: &mut Tree, event: Event) {
         match event {
             Event::Root { part, path, key } => {
-                let node = if self.multi {
+                let node = if let Some(folder) = self.within {
+                    folder
+                } else if self.multi {
                     let name = path.display().to_string();
                     tree.add_listing(tree.root(), false, [Entry { name, size: 0, flags: flags::DIR }])
                 } else {
@@ -214,9 +227,15 @@ impl Assembly {
     ///
     /// Of several locations, only those scanned completely stay in the name of the root. If
     /// just one is left, it becomes the root itself, as if it had been scanned alone.
+    ///
+    /// A scan of one folder of the tree ([`Self::within`]) leaves all of that alone: how the
+    /// tree as a whole was scanned hasn't changed.
     pub fn finish(mut self, tree: &mut Tree) {
         tree.settle();
         tree.sort_exts();
+        if self.within.is_some() {
+            return;
+        }
         let mut info = if !self.multi {
             self.done.pop().map(|(_, info)| info).unwrap_or_default()
         } else if let [(part, _)] = self.done[..] {
@@ -357,6 +376,49 @@ mod tests {
         assert_eq!(tree.info.elapsed, Duration::from_secs(2));
         assert_eq!(tree.info.note.as_deref(), Some("D:\\: MFT unavailable"));
         assert_eq!(&*tree.exts()[0].name, "mkv");
+    }
+
+    #[test]
+    fn a_folder_of_a_finished_tree_is_read_again_in_place() {
+        // A tree that already holds what the folder is about to be found with.
+        let scan = |small: Vec<Entry>, deep: Option<Vec<Entry>>| {
+            let (mut tree, mut assembly) = Assembly::new(&[PathBuf::from("X:\\data")]);
+            assembly.apply(&mut tree, Event::Root { part: 0, path: "X:\\data".into(), key: 0 });
+            assembly.apply(&mut tree, listing(0, 1, vec![file("a.txt", 10), dir("big"), dir("small")]));
+            assembly.apply(&mut tree, listing(1, 3, vec![file("b.bin", 500)]));
+            assembly.apply(&mut tree, listing(2, 3, small));
+            if let Some(deep) = deep {
+                assembly.apply(&mut tree, listing(3, 4, deep));
+            }
+            assembly.apply(&mut tree, Event::Done { part: 0, info: walked(None) });
+            assembly.finish(&mut tree);
+            tree
+        };
+        let mut tree = scan(vec![file("s.txt", 20)], None);
+        let (small, old) = (find(&tree, "small"), find(&tree, "s.txt"));
+
+        let held = tree.empty(small);
+        let mut assembly = Assembly::within(small);
+        assembly.apply(&mut tree, Event::Root { part: 0, path: "X:\\data\\small".into(), key: 0 });
+        assembly.apply(&mut tree, listing(0, 1, vec![file("s.txt", 25), dir("deep")]));
+        assembly.settle(&mut tree);
+        assert!(!tree.node(small).is_pending() && tree.node(find(&tree, "deep")).is_pending());
+        assert_eq!(tree.node(tree.root()).size, 10 + 500 + 25);
+        assembly.apply(&mut tree, listing(1, 2, vec![file("movie.mkv", 9000)]));
+        assembly.finish(&mut tree);
+
+        // The same tree as a scan of everything gives, and still scanned the way it was.
+        assert_eq!(outline(&tree), outline(&scan(vec![file("s.txt", 25), dir("deep")], Some(vec![file("movie.mkv", 9000)]))));
+        assert_eq!(names(&tree, tree.root()), ["small", "big", "a.txt"]);
+        assert_eq!(tree.path_of(find(&tree, "movie.mkv")).unwrap(), PathBuf::from("X:\\data\\small\\deep\\movie.mkv"));
+        assert_eq!((tree.info.method, tree.info.elapsed), ("walk", Duration::from_secs(1)));
+        assert!(!tree.is_reachable(old));
+
+        // Put back instead, the folder holds what it held before.
+        tree.put_back(small, held);
+        tree.sort_exts();
+        assert_eq!(outline(&tree), outline(&scan(vec![file("s.txt", 20)], None)));
+        assert!(tree.is_reachable(old));
     }
 
     #[test]

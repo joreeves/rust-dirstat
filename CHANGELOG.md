@@ -6,6 +6,20 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Rescan this folder** (right-click) now shows the folder while it is being read, the way a
+  scan does. Until now nothing changed on screen before it was done, which for a whole drive
+  in a combined view meant a long wait with only "Rescanning D:\…" in the status bar.
+  - The folder is emptied and fills up again as it is read. The tree, the file types and the
+    treemap follow, and everything around the folder stays on screen.
+  - Progress and **Cancel** are shown above the tree. Cancelling puts back what the folder
+    held before.
+  - As during any scan, deleting and rescanning wait until it has finished. It also waits
+    itself while a delete or an export is still running.
+  - On the top folder of the view it is now a scan like any other, so it uses the MFT scan
+    when that is available.
+
 ## [0.6.3] - 2026-12-14
 
 ### Changed
