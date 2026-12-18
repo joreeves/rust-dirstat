@@ -704,7 +704,8 @@ fn completed_delete_and_rescan_update_tree_and_treemap() {
     assert_eq!(t.node(alpha).size, 600_000 + 250_000 + 70_000);
     assert_eq!(t.node(t.root()).size, 1_070_000);
     assert!(!view(h.state()).scanning && t.preorder(t.root(), None).all(|(id, _)| !t.node(id).is_pending()));
-    let rescanned = format!("Rescanned {}", fx.root.join("alpha_dir").display());
+    // (The path as the tree has it: a temporary folder can go by a short name as well.)
+    let rescanned = format!("Rescanned {}", t.path_of(alpha).unwrap().display());
     assert_eq!(h.state().message.as_ref().map(|m| m.text.as_str()), Some(rescanned.as_str()));
 
     // While a delete or an export is still running, a rescan has to wait.
