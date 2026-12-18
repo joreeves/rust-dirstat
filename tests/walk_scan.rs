@@ -133,7 +133,7 @@ fn rescanning_a_folder_in_place_reflects_changes() {
     assert_eq!(outline(&tree), outline(&fresh));
     assert_eq!(tree.node(tree.root()).size, 4310);
     assert!(find(&tree, "new.bin").is_some() && find(&tree, "old.bin").is_none());
-    assert_eq!(tree.path_of(find(&tree, "more.bin").unwrap()).unwrap(), dir.path().join("work").join("deeper").join("more.bin"));
+    assert_eq!(tree.path_of(find(&tree, "more.bin").unwrap()).unwrap(), path.join("deeper").join("more.bin"));
 
     // A folder that has gone meanwhile ends up empty and unreadable; putting back what it
     // held undoes a rescan.
