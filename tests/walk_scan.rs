@@ -2,10 +2,11 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 use dirstat::model::Tree;
 use dirstat::platform;
-use dirstat::scan::{self, Method, Progress};
+use dirstat::scan::{self, Assembly, Method, Progress};
 
 fn write(path: &Path, len: usize) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -95,7 +96,7 @@ fn forced_mft_reports_an_error_instead_of_falling_back() {
 }
 
 #[test]
-fn rescan_graft_reflects_changes() {
+fn rescanning_a_folder_in_place_reflects_changes() {
     let dir = tempfile::tempdir().unwrap();
     write(&dir.path().join("keep").join("x.bin"), 10);
     write(&dir.path().join("work").join("old.bin"), 1000);
@@ -104,12 +105,56 @@ fn rescan_graft_reflects_changes() {
 
     fs::remove_file(dir.path().join("work").join("old.bin")).unwrap();
     write(&dir.path().join("work").join("new.bin"), 300);
+    write(&dir.path().join("work").join("deeper").join("more.bin"), 4000);
     let work = find(&tree, "work").unwrap();
     let path = tree.path_of(work).unwrap();
-    let rescanned = scan::walk_folder(&path, &Progress::new()).unwrap();
-    tree.graft(work, &rescanned);
-    assert_eq!(tree.node(tree.root()).size, 310);
-    assert!(find(&tree, "new.bin").is_some());
+    let held = tree.empty(work);
+    assert_eq!(tree.node(tree.root()).size, 10);
+    // The walk reports from several threads, a folder always before what is inside it.
+    let state = Mutex::new((tree, Assembly::within(work)));
+    let sink = |event| {
+        let (tree, assembly) = &mut *state.lock().unwrap();
+        assembly.apply(tree, event);
+    };
+    scan::walk_folder_events(&path, &Progress::new(), &sink).unwrap();
+    let (mut tree, assembly) = state.into_inner().unwrap();
+    assembly.finish(&mut tree);
+
+    // The same as a scan of everything gives.
+    let fresh = scan::scan(dir.path(), Method::Walk, &Progress::new()).unwrap();
+    let outline = |t: &Tree| -> Vec<String> {
+        t.preorder(t.root(), None)
+            .map(|(id, depth)| {
+                let n = t.node(id);
+                format!("{depth} {} {} {} {} {:#x}", n.name, n.size, n.files, n.dirs, n.flags)
+            })
+            .collect()
+    };
+    assert_eq!(outline(&tree), outline(&fresh));
+    assert_eq!(tree.node(tree.root()).size, 4310);
+    assert!(find(&tree, "new.bin").is_some() && find(&tree, "old.bin").is_none());
+    assert_eq!(tree.path_of(find(&tree, "more.bin").unwrap()).unwrap(), dir.path().join("work").join("deeper").join("more.bin"));
+
+    // A folder that has gone meanwhile ends up empty and unreadable; putting back what it
+    // held undoes a rescan.
+    fs::remove_dir_all(dir.path().join("work")).unwrap();
+    let held_again = tree.empty(work);
+    let state = Mutex::new((tree, Assembly::within(work)));
+    let sink = |event| {
+        let (tree, assembly) = &mut *state.lock().unwrap();
+        assembly.apply(tree, event);
+    };
+    scan::walk_folder_events(&path, &Progress::new(), &sink).unwrap();
+    let (mut tree, assembly) = state.into_inner().unwrap();
+    assembly.finish(&mut tree);
+    let n = tree.node(work);
+    assert!(n.is_unreadable() && !n.is_pending() && n.children.is_empty());
+    assert_eq!(tree.node(tree.root()).size, 10);
+    tree.put_back(work, held_again);
+    assert_eq!(outline(&tree), outline(&fresh));
+    tree.put_back(work, held);
+    assert_eq!(tree.node(tree.root()).size, 1010);
+    assert!(find(&tree, "old.bin").is_some() && find(&tree, "new.bin").is_none());
 }
 
 #[test]

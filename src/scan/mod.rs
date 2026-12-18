@@ -124,14 +124,14 @@ pub fn scan_events(
     scan_into(paths, method, progress, &Feed::new(sink, paths.len()))
 }
 
-/// Walks the single folder `path` into a tree of its own, without checking first that it
-/// exists: a folder that can't be read gives an empty, unreadable tree. Used to rescan a folder.
-pub fn walk_folder(path: &Path, progress: &Progress) -> Result<Tree, Cancelled> {
-    collect(&[path.to_path_buf()], |feed| {
-        walk::walk(path, 0, progress, feed)?;
-        feed.send(Event::Done { part: 0, info: ScanInfo { method: "walk", ..Default::default() } });
-        Ok(())
-    })
+/// Walks the single folder `path`, sending `sink` what it finds while it runs. Used to read a
+/// folder of a tree again: an [`Assembly::within`] for that folder turns the events into its
+/// new contents.
+///
+/// It doesn't check first that the folder exists: one that can't be read ends up empty and
+/// marked unreadable.
+pub fn walk_folder_events(path: &Path, progress: &Progress, sink: &(dyn Fn(Event) + Sync)) -> Result<(), Cancelled> {
+    walk::walk(path, 0, progress, &Feed::new(sink, 1))
 }
 
 /// Runs `report` and assembles the events it sends into the finished tree.

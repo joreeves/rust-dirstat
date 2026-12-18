@@ -21,7 +21,7 @@ use eframe::egui::{self, Button, Color32, ProgressBar, RichText};
 use self::actions::{Action, ExportFormat};
 use self::treemap_view::Source;
 use crate::diff::{self, Diff, Side};
-use crate::model::{NodeId, Tree};
+use crate::model::{Emptied, NodeId, Tree};
 use crate::platform::{self, DriveInfo};
 use crate::scan::{self, Assembly, Cancelled, Method, Progress};
 use crate::update;
@@ -141,6 +141,9 @@ struct ScanJob {
     progress: Arc<Progress>,
     rx: Receiver<ScanMessage>,
     assembly: Assembly,
+    /// For a scan that reads one folder of the tree again instead of filling a tree of its
+    /// own: that folder, and what it held before.
+    refill: Option<(NodeId, Emptied)>,
     started: Instant,
     /// The tree has grown since the treemap was last redrawn.
     treemap_stale: bool,
@@ -150,9 +153,32 @@ struct ScanJob {
     sort_types_at: Instant,
 }
 
+impl ScanJob {
+    fn new(
+        paths: Vec<PathBuf>,
+        progress: Arc<Progress>,
+        rx: Receiver<ScanMessage>,
+        assembly: Assembly,
+        refill: Option<(NodeId, Emptied)>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            paths,
+            progress,
+            rx,
+            assembly,
+            refill,
+            started: now,
+            treemap_stale: false,
+            redraw_treemap_at: now,
+            blocked_since: None,
+            sort_types_at: now,
+        }
+    }
+}
+
 enum JobResult {
     /// `epoch` is [`App::epoch`] when the job started: the tree `node` belongs to.
-    Rescanned { epoch: u64, node: NodeId, result: Result<Box<Tree>, Cancelled> },
     Deleted { epoch: u64, node: NodeId, path: PathBuf, result: Result<(), String> },
     Exported { path: PathBuf, result: Result<(), String> },
 }
@@ -457,18 +483,55 @@ impl App {
         let mut view = View::new(&tree);
         view.scanning = true;
         self.loaded = Some(Loaded { tree: Arc::new(tree), view, targets: paths.clone() });
-        let now = Instant::now();
-        self.scan = Some(ScanJob {
-            paths,
-            progress,
-            rx,
-            assembly,
-            started: now,
-            treemap_stale: false,
-            redraw_treemap_at: now,
-            blocked_since: None,
-            sort_types_at: now,
-        });
+        self.scan = Some(ScanJob::new(paths, progress, rx, assembly, None));
+    }
+
+    /// Reads folder `id` of the tree on screen again ("Rescan this folder").
+    fn start_rescan(&mut self, id: NodeId, ctx: &egui::Context) {
+        if self.busy() {
+            return;
+        }
+        let Some(loaded) = &self.loaded else { return };
+        let tree = &loaded.tree;
+        if id == tree.root() {
+            // Everything on screen: scan it like any location, into a tree of its own. (A root
+            // that only groups several locations has no path, and stands for all of them.)
+            let paths = tree.path_of(id).map_or_else(|| loaded.targets.clone(), |path| vec![path]);
+            return self.start_scan(paths, ctx);
+        }
+        let Some(path) = tree.path_of(id).filter(|_| tree.is_reachable(id) && tree.node(id).is_dir()) else { return };
+        let progress = Arc::new(Progress::new());
+        let (tx, rx) = mpsc::channel();
+        let (thread_progress, thread_path, ctx2) = (progress.clone(), path.clone(), ctx.clone());
+        std::thread::Builder::new()
+            .name("rescan".into())
+            .spawn(move || {
+                let found = |event| {
+                    let _ = tx.send(ScanMessage::Found(event));
+                };
+                let result = scan::walk_folder_events(&thread_path, &thread_progress, &found);
+                let _ = tx.send(ScanMessage::Finished(result.map_err(Into::into)));
+                ctx2.request_repaint();
+            })
+            .expect("failed to spawn rescan thread");
+        self.show_rescan(id, path, progress, rx);
+    }
+
+    /// Puts the scan of one folder of the tree on screen. The folder (`id`, at `path`) is
+    /// emptied and grows back from what `rx` delivers, the way a whole tree grows during its
+    /// first scan. Everything around it stays.
+    fn show_rescan(&mut self, id: NodeId, path: PathBuf, progress: Arc<Progress>, rx: Receiver<ScanMessage>) {
+        let Some(loaded) = &mut self.loaded else { return };
+        let tree = Arc::make_mut(&mut loaded.tree);
+        let held = tree.empty(id);
+        if let Some(remap) = tree.sort_exts() {
+            loaded.view.remap_exts(&remap);
+        }
+        loaded.view.validate(tree);
+        loaded.view.scanning = true;
+        self.treemap.invalidate();
+        self.confirm_delete = None;
+        self.scan = Some(ScanJob::new(vec![path], progress, rx, Assembly::within(id), Some((id, held))));
     }
 
     /// Adds what the running scan has found since the last frame to the tree on screen. Once
@@ -541,8 +604,8 @@ impl App {
         }
         let Some(outcome) = outcome else { return };
         let Some(job) = self.scan.take() else { return };
-        match outcome {
-            Ok(()) => {
+        match (outcome, job.refill) {
+            (Ok(()), refill) => {
                 // Nothing else holds the tree: it was free to grow a moment ago.
                 let tree = Arc::make_mut(&mut loaded.tree);
                 if let Some(remap) = tree.sort_exts() {
@@ -554,10 +617,29 @@ impl App {
                 loaded.view.validate(tree);
                 loaded.view.scanning = false;
                 self.treemap.invalidate();
-                let text = scanned_message(tree);
+                let text = match refill {
+                    Some(_) => format!("Rescanned {}", paths_label(&job.paths)),
+                    None => scanned_message(tree),
+                };
                 self.info(text);
             }
-            Err(e) => {
+            (Err(e), Some((folder, held))) => {
+                // Half of a folder's new contents are no use: it gets back what it held.
+                let tree = Arc::make_mut(&mut loaded.tree);
+                tree.put_back(folder, held);
+                if let Some(remap) = tree.sort_exts() {
+                    loaded.view.remap_exts(&remap);
+                }
+                loaded.view.validate(tree);
+                loaded.view.scanning = false;
+                self.treemap.invalidate();
+                if e.is::<Cancelled>() {
+                    self.info("Rescan cancelled");
+                } else {
+                    self.error(format!("Rescan of {} failed: {e:#}", paths_label(&job.paths)));
+                }
+            }
+            (Err(e), None) => {
                 self.loaded = None;
                 self.treemap.reset();
                 if e.is::<Cancelled>() {
@@ -725,19 +807,6 @@ impl App {
                 }
                 self.info(format!("Moved {} to the Recycle Bin", path.display()));
             }
-            JobResult::Rescanned { result: Err(_), .. } => self.info("Rescan cancelled"),
-            JobResult::Rescanned { epoch, node, result: Ok(scan) } => {
-                if let Some(l) = self.loaded.as_mut().filter(|_| epoch == self.epoch) {
-                    let tree = Arc::make_mut(&mut l.tree);
-                    if tree.is_reachable(node) {
-                        tree.graft(node, &scan);
-                        l.view.validate(tree);
-                        self.treemap.invalidate();
-                        let path = tree.path_of(node).map(|p| p.display().to_string()).unwrap_or_default();
-                        self.info(format!("Rescanned {path}"));
-                    }
-                }
-            }
         }
     }
 
@@ -831,20 +900,11 @@ impl App {
                     });
                 }
             }
-            Action::Rescan(id) => {
-                if let Some(path) = self.node_path(id) {
-                    let tx = self.jobs_tx.clone();
-                    let ctx2 = ctx.clone();
-                    let epoch = self.epoch;
-                    self.jobs_running += 1;
-                    self.info(format!("Rescanning {}…", path.display()));
-                    std::thread::spawn(move || {
-                        let result = scan::walk_folder(&path, &Progress::new()).map(Box::new);
-                        let _ = tx.send(JobResult::Rescanned { epoch, node: id, result });
-                        ctx2.request_repaint();
-                    });
-                }
+            // A delete that is still running may be inside the folder, and an export reads the tree.
+            Action::Rescan(_) if self.jobs_running > 0 => {
+                self.info("Rescanning has to wait until the delete or export that is running has finished");
             }
+            Action::Rescan(id) => self.start_rescan(id, ctx),
             Action::Export(_) if self.compared.is_some() => self.export_diff(ctx),
             Action::Export(format) => self.export(format, ctx),
             Action::OpenCompare => self.open_compare_dialog(),

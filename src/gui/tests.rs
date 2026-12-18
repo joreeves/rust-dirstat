@@ -697,12 +697,31 @@ fn completed_delete_and_rescan_update_tree_and_treemap() {
     fs::write(fx.root.join("alpha_dir").join("fresh.iso"), vec![1u8; 70_000]).unwrap();
     let ctx = h.ctx.clone();
     h.state_mut().apply(Action::Rescan(alpha), &ctx);
-    wait(&mut h, "rescan", |app| app.jobs_running == 0);
+    assert!(h.state().scan.is_some() && view(h.state()).scanning, "it runs as a scan, on screen");
+    wait(&mut h, "rescan", scanned);
     let t = tree(h.state());
     // big.bin still exists on disk (only the job result was simulated), so it reappears.
     assert_eq!(t.node(alpha).size, 600_000 + 250_000 + 70_000);
     assert_eq!(t.node(t.root()).size, 1_070_000);
-    assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Rescanned")));
+    assert!(!view(h.state()).scanning && t.preorder(t.root(), None).all(|(id, _)| !t.node(id).is_pending()));
+    let rescanned = format!("Rescanned {}", fx.root.join("alpha_dir").display());
+    assert_eq!(h.state().message.as_ref().map(|m| m.text.as_str()), Some(rescanned.as_str()));
+
+    // While a delete or an export is still running, a rescan has to wait.
+    h.state_mut().jobs_running = 1;
+    h.state_mut().apply(Action::Rescan(alpha), &ctx);
+    assert!(h.state().scan.is_none());
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Rescanning has to wait")));
+    h.state_mut().jobs_running = 0;
+
+    // Rescanning the top folder is a scan of everything, into a new tree.
+    fs::write(fx.root.join("top.iso"), vec![1u8; 5_000]).unwrap();
+    let (epoch, root) = (h.state().epoch, tree(h.state()).root());
+    h.state_mut().apply(Action::Rescan(root), &ctx);
+    wait(&mut h, "rescan of everything", scanned);
+    assert_eq!(h.state().epoch, epoch + 1);
+    assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 1_075_000);
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Scanned 6 files")));
 }
 
 fn compared(app: &App) -> &Compared {
@@ -1121,6 +1140,135 @@ fn cancelling_drops_what_was_found_but_not_shown_yet() {
     h.run_steps(2);
     assert!(h.state().scan.is_none() && h.state().loaded.is_none());
     assert!(h.state().message.as_ref().is_some_and(|m| m.text == "Scan cancelled"));
+}
+
+/// A finished scan of `X:\data` on screen: `notes.txt`, `photos\cat.jpg` and `video\film.mkv`.
+fn played_tree(h: &mut Harness<'_, App>) {
+    let (tx, _progress) = played_scan(h, "X:\\data");
+    found_root(&tx, "X:\\data");
+    found_listing(&tx, 0, 1, vec![file_entry("notes.txt", 300_000), dir_entry("photos"), dir_entry("video")]);
+    found_listing(&tx, 1, 3, vec![file_entry("cat.jpg", 50_000)]);
+    found_listing(&tx, 2, 3, vec![file_entry("film.mkv", 900_000)]);
+    finish_scan(&tx, Ok(()));
+    wait(h, "the finished scan", scanned);
+}
+
+/// Starts reading folder `id` of the tree on screen again, with findings the test sends by hand.
+fn played_rescan(h: &mut Harness<'_, App>, id: NodeId) -> (mpsc::Sender<ScanMessage>, Arc<Progress>) {
+    let (tx, rx) = mpsc::channel();
+    let progress = Arc::new(Progress::new());
+    let path = tree(h.state()).path_of(id).unwrap();
+    h.state_mut().show_rescan(id, path, progress.clone(), rx);
+    h.step();
+    (tx, progress)
+}
+
+#[test]
+fn a_rescanned_folder_grows_back_while_the_rest_stays() {
+    let mut h = idle_harness();
+    played_tree(&mut h);
+    let (video, old_film, notes) = (node_named(h.state(), "video"), node_named(h.state(), "film.mkv"), node_named(h.state(), "notes.txt"));
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::Select { id: notes, reveal: true }, &ctx);
+    assert_eq!(child_names(h.state(), tree(h.state()).root()), ["video", "notes.txt", "photos"]);
+
+    // The folder is emptied and waits to be read. Everything else stays on screen, with the
+    // progress of the scan above it.
+    let (tx, _progress) = played_rescan(&mut h, video);
+    h.run_steps(2);
+    h.get_by_label("Scanning X:\\data\\video");
+    h.get_by_label("Cancel");
+    h.get_by_label("File types");
+    h.get_by_label("📄 notes.txt");
+    h.get_by_label("📁 photos");
+    h.get_by_label_contains(&format!("{}  •  2 files  •  2 folders  •  so far", format_size(350_000)));
+    let app = h.state();
+    assert!(app.scan.is_some() && view(app).scanning);
+    assert!(tree(app).node(video).is_pending() && !tree(app).is_reachable(old_film));
+    assert_eq!(child_names(app, tree(app).root()), ["notes.txt", "photos", "video"]);
+    assert!(tree(app).exts().iter().all(|e| &*e.name != "mkv" || e.files == 0));
+    wait(&mut h, "the treemap without the folder's files", |app| app.treemap.is_current());
+    assert!(h.state().treemap.tile_center(tree(h.state()), notes).is_some());
+
+    // What the scan finds in it shows up as it arrives: in the tree, the file types and the treemap.
+    found_root(&tx, "X:\\data\\video");
+    found_listing(&tx, 0, 1, vec![file_entry("film.mkv", 900_000), dir_entry("clips")]);
+    wait(&mut h, "the folder's first files", |app| tree(app).node(video).size == 900_000);
+    let app = h.state();
+    assert_eq!(view(app).selected, Some(notes), "the selection is kept");
+    assert_eq!(child_names(app, tree(app).root()), ["video", "notes.txt", "photos"]);
+    assert_eq!(tree(app).node(tree(app).root()).size, 1_250_000);
+    assert!(!tree(app).node(video).is_pending() && tree(app).node(node_named(app, "clips")).is_pending());
+    assert!(h.get_by_label("📁 video").rect().top() < h.get_by_label("📄 notes.txt").rect().top());
+    h.get_by_label(".mkv");
+    let film = node_named(h.state(), "film.mkv");
+    assert_ne!(film, old_film);
+    wait(&mut h, "the file in the treemap", |app| app.treemap.is_current() && app.treemap.tile_center(tree(app), film).is_some());
+    // Until it has finished, nothing can be deleted or rescanned.
+    h.get_by_label("📁 photos").click_secondary();
+    h.run_steps(2);
+    assert!(is_disabled(h.get_by_label("Move to Recycle Bin…")));
+    assert!(is_disabled(h.get_by_label("Rescan this folder")));
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+
+    // The rest arrives and the scan ends: the folder is complete, in the tree it was in.
+    found_listing(&tx, 1, 2, vec![file_entry("new.mp4", 400_000)]);
+    let epoch = h.state().epoch;
+    finish_scan(&tx, Ok(()));
+    wait(&mut h, "the finished rescan", scanned);
+    let app = h.state();
+    assert!(!view(app).scanning && app.epoch == epoch);
+    assert_eq!(tree(app).node(video).size, 1_300_000);
+    assert_eq!(tree(app).node(tree(app).root()).size, 1_650_000);
+    assert_eq!(tree(app).path_of(node_named(app, "new.mp4")).unwrap(), PathBuf::from("X:\\data\\video\\clips\\new.mp4"));
+    assert!(app.message.as_ref().is_some_and(|m| m.text == "Rescanned X:\\data\\video" && !m.error));
+    h.get_by_label_contains(&format!("{}  •  4 files  •  3 folders  •  walk in 1.5 s", format_size(1_650_000)));
+}
+
+#[test]
+fn a_cancelled_or_failed_rescan_puts_the_folder_back_as_it_was() {
+    let mut h = idle_harness();
+    played_tree(&mut h);
+    let (video, film) = (node_named(h.state(), "video"), node_named(h.state(), "film.mkv"));
+    let as_it_was = |app: &App| {
+        let t = tree(app);
+        app.scan.is_none()
+            && !view(app).scanning
+            && t.is_reachable(film)
+            && !t.node(video).is_pending()
+            && child_names(app, video) == ["film.mkv"]
+            && child_names(app, t.root()) == ["video", "notes.txt", "photos"]
+            && (t.node(t.root()).size, t.node(t.root()).files, t.node(t.root()).dirs) == (1_250_000, 3, 2)
+            && &*t.exts()[0].name == "mkv"
+            && t.preorder(t.root(), None).all(|(id, _)| &*t.node(id).name != "other.bin")
+    };
+    assert!(as_it_was(h.state()));
+
+    let (tx, progress) = played_rescan(&mut h, video);
+    found_root(&tx, "X:\\data\\video");
+    found_listing(&tx, 0, 1, vec![file_entry("other.bin", 5)]);
+    wait(&mut h, "what the rescan found", |app| tree(app).node(video).size == 5);
+    h.get_by_label("Cancel").click();
+    h.step();
+    assert!(progress.is_cancelled());
+    finish_scan(&tx, Err(Cancelled.into()));
+    wait(&mut h, "the cancelled rescan", |app| app.scan.is_none());
+    assert!(as_it_was(h.state()));
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text == "Rescan cancelled" && !m.error));
+    wait(&mut h, "the treemap as it was", |app| app.treemap.is_current() && app.treemap.tile_center(tree(app), film).is_some());
+    h.get_by_label(".mkv");
+
+    let (tx, _progress) = played_rescan(&mut h, video);
+    found_root(&tx, "X:\\data\\video");
+    found_listing(&tx, 0, 1, vec![file_entry("other.bin", 5)]);
+    wait(&mut h, "what the rescan found", |app| tree(app).node(video).size == 5);
+    drop(tx);
+    wait(&mut h, "the failed rescan", |app| app.scan.is_none());
+    assert!(as_it_was(h.state()));
+    let message = h.state().message.as_ref().unwrap();
+    assert!(message.error);
+    assert_eq!(message.text, "Rescan of X:\\data\\video failed: the scan stopped unexpectedly");
 }
 
 /// Frame times while a real scan grows the tree on screen, and how far the window lags behind

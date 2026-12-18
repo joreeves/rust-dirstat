@@ -129,6 +129,16 @@ pub struct Entry {
     pub flags: u8,
 }
 
+/// What a folder held before [`Tree::empty`] took it out.
+#[derive(Debug)]
+pub struct Emptied {
+    children: Vec<NodeId>,
+    size: u64,
+    files: u64,
+    dirs: u64,
+    flags: u8,
+}
+
 /// Folders whose children are waiting for [`Tree::settle`] to put them in order.
 #[derive(Clone, Debug, Default)]
 struct Pending {
@@ -254,7 +264,7 @@ impl Tree {
     }
 
     /// Appends a child under `parent`. Sizes of ancestors are not updated until
-    /// [`Tree::finalize`] (or the `remove`/`graft` helpers) run.
+    /// [`Tree::finalize`] runs.
     pub fn add_child(&mut self, parent: NodeId, name: &str, size: u64, node_flags: u8) -> NodeId {
         self.push_node(parent, name.into(), size, node_flags)
     }
@@ -473,6 +483,13 @@ impl Tree {
     /// Recounts bytes/files per extension over the reachable tree and re-sorts the table so
     /// index 0 is the extension with the most bytes. Node `ext` indices are remapped.
     pub fn rebuild_ext_stats(&mut self) {
+        self.recount_exts();
+        self.sort_exts();
+    }
+
+    /// Recounts bytes/files per extension over the reachable tree, leaving the table in the
+    /// order it has.
+    fn recount_exts(&mut self) {
         for e in &mut self.exts {
             e.bytes = 0;
             e.files = 0;
@@ -610,16 +627,6 @@ impl Tree {
         self.rebuild_ext_stats();
     }
 
-    /// Copies what `other` holds below its root to below `parent`.
-    fn copy_children(&mut self, parent: NodeId, other: &Tree) {
-        let mut stack: Vec<(NodeId, NodeId)> = other.node(other.root).children.iter().map(|&c| (c, parent)).collect();
-        while let Some((src, dst_parent)) = stack.pop() {
-            let n = other.node(src);
-            let id = self.add_child(dst_parent, &n.name, n.size, n.flags);
-            stack.extend(n.children.iter().map(|&c| (c, id)));
-        }
-    }
-
     /// Extension index of the largest file reached by following the largest child downwards;
     /// used to color directories that are too small to subdivide in the treemap.
     pub fn dominant_ext(&self, id: NodeId) -> u32 {
@@ -661,31 +668,50 @@ impl Tree {
         true
     }
 
-    /// Replaces the contents of directory `id` with those of `scan`, a fresh scan of that
-    /// folder, updating ancestor totals. The old children stay in the arena but become
-    /// unreachable.
-    pub fn graft(&mut self, id: NodeId, scan: &Tree) {
-        let old = &self.nodes[id.index()];
-        let (old_size, old_files, old_dirs) = (old.size, old.files, old.dirs);
-        {
-            let n = &mut self.nodes[id.index()];
-            n.children.clear();
-            n.flags = (n.flags & !flags::UNREADABLE) | (scan.node(scan.root).flags & flags::UNREADABLE);
-        }
-        self.copy_children(id, scan);
-        self.recompute_subtree(id);
-        let new = &self.nodes[id.index()];
-        let (new_size, new_files, new_dirs) = (new.size, new.files, new.dirs);
-        let mut cur = self.nodes[id.index()].parent;
+    /// Takes everything out of folder `id`, for a scan that is about to read it again: the
+    /// folder counts as not read yet ([`flags::PENDING`]) and [`Tree::add_listing`] fills it
+    /// again. What it held stays in the arena but becomes unreachable.
+    ///
+    /// The totals of the folders above it and of the file types are brought up to date. The
+    /// file types keep their places, though: call [`Tree::sort_exts`] to order them again.
+    ///
+    /// Returns what the folder held, which [`Tree::put_back`] takes to undo this.
+    pub fn empty(&mut self, id: NodeId) -> Emptied {
+        let n = &mut self.nodes[id.index()];
+        let held = Emptied { children: std::mem::take(&mut n.children), size: n.size, files: n.files, dirs: n.dirs, flags: n.flags };
+        n.flags = (n.flags & !flags::UNREADABLE) | flags::PENDING;
+        self.set_totals(id, 0, 0, 0);
+        self.recount_exts();
+        held
+    }
+
+    /// Gives folder `id` back what [`Tree::empty`] took out of it, in place of anything added
+    /// to it since. Totals are brought up to date the way [`Tree::empty`] does it.
+    pub fn put_back(&mut self, id: NodeId, held: Emptied) {
+        // Nothing may be waiting to be put in order among children that are about to go.
+        self.settle();
+        let n = &mut self.nodes[id.index()];
+        n.children = held.children;
+        n.flags = held.flags;
+        self.set_totals(id, held.size, held.files, held.dirs);
+        self.recount_exts();
+    }
+
+    /// Sets the totals of folder `id` and carries the change up to the root, keeping every
+    /// folder on the way in its place among its siblings.
+    fn set_totals(&mut self, id: NodeId, size: u64, files: u64, dirs: u64) {
+        let n = &mut self.nodes[id.index()];
+        let (old_size, old_files, old_dirs) = (n.size, n.files, n.dirs);
+        (n.size, n.files, n.dirs) = (size, files, dirs);
+        let mut cur = n.parent;
         while let Some(a) = cur {
             let an = &mut self.nodes[a.index()];
-            an.size = an.size - old_size + new_size;
-            an.files = an.files - old_files + new_files;
-            an.dirs = an.dirs - old_dirs + new_dirs;
+            an.size = an.size - old_size + size;
+            an.files = an.files - old_files + files;
+            an.dirs = an.dirs - old_dirs + dirs;
             cur = an.parent;
             self.resort_children_of(a);
         }
-        self.rebuild_ext_stats();
     }
 
     /// Pre-order traversal from `from` (children visited largest first), yielding
@@ -809,20 +835,42 @@ mod tests {
     }
 
     #[test]
-    fn graft_replaces_subtree() {
+    fn an_emptied_folder_is_filled_again_or_gets_its_contents_back() {
+        let children = |t: &Tree, id: NodeId| -> Vec<String> { t.node(id).children.iter().map(|&c| t.node(c).name.to_string()).collect() };
         let mut t = sample();
-        let sub = find(&t, "sub");
-        let old_child = find(&t, "b.TXT");
-        let rescanned = Tree::from_scan("", dir("sub", vec![file("new.dat", 1000), dir("d", vec![file("x.txt", 1)])]));
-        t.graft(sub, &rescanned);
-        assert!(!t.is_reachable(old_child));
-        assert!(t.is_reachable(sub));
+        let before = outline(&t);
+        let (sub, old_child) = (find(&t, "sub"), find(&t, "b.TXT"));
+
+        // Emptied, the folder counts as not read yet. Everything above it follows, and so do
+        // the file types.
+        let held = t.empty(sub);
+        assert!(t.node(sub).is_pending() && t.node(sub).children.is_empty());
+        assert!(t.is_reachable(sub) && !t.is_reachable(old_child));
         let root = t.node(t.root());
-        assert_eq!(root.size, 10 + 1 + 1001);
-        assert_eq!(root.files, 2 + 2);
-        assert_eq!(root.dirs, 2);
+        assert_eq!((root.size, root.files, root.dirs), (10 + 1, 2, 1));
+        assert_eq!(children(&t, t.root()), ["a.txt", "noext", "link", "sub"]);
+        let txt = t.exts().iter().find(|e| &*e.name == "txt").unwrap();
+        assert_eq!((txt.bytes, txt.files), (10, 1));
+        assert!(t.exts().iter().all(|e| &*e.name != "bin" || e.files == 0));
+
+        // It is filled again the way a scan fills any folder.
+        let first = t.add_listing(sub, false, [entry("new.dat", 1000, 0), entry("d", 0, flags::DIR)]);
+        let d = NodeId(first.0 + 1);
+        t.add_listing(d, false, [entry("x.txt", 1, 0)]);
+        t.settle();
+        t.sort_exts();
+        assert!(!t.node(sub).is_pending());
+        let root = t.node(t.root());
+        assert_eq!((root.size, root.files, root.dirs), (10 + 1 + 1001, 2 + 2, 2));
+        assert_eq!(children(&t, t.root()), ["sub", "a.txt", "noext", "link"]);
         assert_eq!(&*t.exts()[0].name, "dat");
         assert!(t.preorder(t.root(), None).all(|(id, _)| &*t.node(id).name != "b.TXT"));
+
+        // Or it gets back what it held, and the tree is as it was.
+        t.put_back(sub, held);
+        t.sort_exts();
+        assert_eq!(outline(&t), before);
+        assert!(t.is_reachable(old_child) && !t.is_reachable(d));
     }
 
     #[test]
