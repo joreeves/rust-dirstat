@@ -2,13 +2,17 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
+use super::scan_job::ScanMessage;
 use super::*;
+use crate::scan::{self, Cancelled, Progress};
+use crate::util::{format_count, format_size};
 
 mod screenshots;
 

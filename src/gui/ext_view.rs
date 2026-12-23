@@ -6,6 +6,7 @@ use egui_extras::TableBuilder;
 use super::View;
 use super::actions::Action;
 use super::columns::Columns;
+use super::tree_view::{right, row_height};
 use crate::colors::ext_color;
 use crate::model::{ExtStat, Tree};
 use crate::util::{format_count, format_size, percent};
@@ -25,7 +26,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
     });
     let total = tree.node(tree.root()).size;
     let rows: Vec<(u32, &ExtStat)> = tree.exts_by_size().filter(|(_, e)| e.files > 0).collect();
-    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0;
+    let row_height = row_height(ui);
     // Extension takes the leftover width; the number columns keep their widths and clip. Nothing
     // here grows with its content, so the panel can be dragged narrower again after widening it.
     let columns = Columns::new(ui, "exts", NAME_MIN_WIDTH, &COLUMNS);
@@ -65,10 +66,4 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
             });
         });
     columns.lines(ui);
-}
-
-fn right(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.label(text);
-    });
 }

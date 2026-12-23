@@ -111,20 +111,21 @@ fn print_children(tree: &Tree, dir: NodeId, level: usize, opts: &ReportOptions, 
 /// The `n` largest files in the tree, largest first. Files of the same size come in the order
 /// the tree lists them, whatever order the scan found them in.
 pub fn largest_files(tree: &Tree, n: usize) -> Vec<NodeId> {
-    let mut heap: BinaryHeap<Reverse<(u64, Reverse<usize>, NodeId)>> = BinaryHeap::with_capacity(n + 1);
-    for (position, (id, _)) in tree.preorder(tree.root(), None).enumerate() {
-        let node = tree.node(id);
-        if !node.is_file() {
-            continue;
-        }
-        heap.push(Reverse((node.size, Reverse(position), id)));
+    largest(tree, n, |id| tree.node(id).is_file())
+}
+
+/// The `n` largest nodes that `wanted` accepts, largest first, and in tree order where sizes are
+/// the same.
+fn largest(tree: &Tree, n: usize, wanted: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
+    // The smallest of the `n` largest so far is on top, ready to make room for a larger one.
+    let mut heap = BinaryHeap::with_capacity(n + 1);
+    for (position, (id, _)) in tree.preorder(tree.root(), None).enumerate().filter(|&(_, (id, _))| wanted(id)) {
+        heap.push(Reverse((tree.node(id).size, Reverse(position), id)));
         if heap.len() > n {
             heap.pop();
         }
     }
-    let mut v: Vec<_> = heap.into_iter().map(|Reverse(found)| found).collect();
-    v.sort_by_key(|&found| Reverse(found));
-    v.into_iter().map(|(_, _, id)| id).collect()
+    heap.into_sorted_vec().into_iter().map(|Reverse((_, _, id))| id).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -158,13 +159,7 @@ pub fn print_diff_report(diff: &Diff, opts: &DiffReportOptions, out: &mut impl W
             writeln!(out, "Warning: {} folders could not be read", format_count(loc.info.unreadable))?;
         }
     }
-    let (l, r) = (diff.left.size, diff.right.size);
-    let net = match r.cmp(&l) {
-        std::cmp::Ordering::Greater => format!("Right is {} larger", format_size(r - l)),
-        std::cmp::Ordering::Less => format!("Right is {} smaller", format_size(l - r)),
-        std::cmp::Ordering::Equal => "Both have the same total size".to_owned(),
-    };
-    writeln!(out, "{net}. Compared in {:.2} s.", diff.elapsed.as_secs_f64())?;
+    writeln!(out, "{}. Compared in {:.2} s.", diff.net_text(), diff.elapsed.as_secs_f64())?;
     if diff.changes() == 0 {
         writeln!(out, "\nNo differences: the same items with the same sizes on both sides.")?;
         return Ok(());
@@ -198,13 +193,7 @@ fn print_diff_children(diff: &Diff, dir: NodeId, level: usize, opts: &DiffReport
         let e = diff.entry(c);
         let name = if n.is_dir() { format!("{}\\", n.name) } else { n.name.to_string() };
         let size = |side: Side| if e.on(side) { format_size(e.size(side)) } else { "-".to_owned() };
-        let what = match e.status {
-            Status::LargerLeft | Status::LargerRight | Status::Changed if n.is_dir() => match e.changes {
-                1 => "1 difference".to_owned(),
-                n => format!("{} differences", format_count(u64::from(n))),
-            },
-            status => status.label().to_lowercase(),
-        };
+        let what = diff.status_text(c).to_lowercase();
         writeln!(
             out,
             "{:>11} {:>11} {:>12}  {}{}  ({what})",
@@ -226,21 +215,7 @@ fn print_diff_children(diff: &Diff, dir: NodeId, level: usize, opts: &DiffReport
 
 /// The `n` files (and links) with the most bytes that differ, largest first.
 pub fn largest_differences(diff: &Diff, n: usize) -> Vec<NodeId> {
-    let tree = &diff.tree;
-    let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::with_capacity(n + 1);
-    for (id, _) in tree.preorder(tree.root(), None) {
-        let node = tree.node(id);
-        if node.is_dir() || diff.entry(id).status == Status::Same {
-            continue;
-        }
-        heap.push(Reverse((node.size, id)));
-        if heap.len() > n {
-            heap.pop();
-        }
-    }
-    let mut v: Vec<_> = heap.into_iter().map(|Reverse((s, id))| (s, id)).collect();
-    v.sort_by_key(|&(size, id)| (Reverse(size), id));
-    v.into_iter().map(|(_, id)| id).collect()
+    largest(&diff.tree, n, |id| !diff.tree.node(id).is_dir() && diff.entry(id).status != Status::Same)
 }
 
 #[cfg(test)]

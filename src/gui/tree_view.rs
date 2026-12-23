@@ -20,9 +20,9 @@ const LEVEL_COLORS: [Color32; 6] = [
 ];
 
 /// Narrowest width of the Name column.
-const NAME_MIN_WIDTH: f32 = 140.0;
+pub(super) const NAME_MIN_WIDTH: f32 = 140.0;
 /// Room for column spacing, the scroll bar and panel margins.
-const CHROME_WIDTH: f32 = 48.0;
+pub(super) const CHROME_WIDTH: f32 = 48.0;
 /// The default and the narrowest width of the columns after Name: % of parent, Size, Files and
 /// Folders.
 const COLUMNS: [(f32, f32); 4] = [(120.0, 60.0), (85.0, 60.0), (80.0, 50.0), (70.0, 50.0)];
@@ -35,29 +35,11 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
         view.rebuild_rows(tree);
     }
     handle_keys(ui, tree, view, actions, true);
-    let scroll_row = if std::mem::take(&mut view.scroll_to_selected) {
-        view.selected.and_then(|s| view.rows.iter().position(|&(id, _)| id == s))
-    } else {
-        None
-    };
-    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0;
-
+    let row_height = row_height(ui);
     // Name takes whatever width is left. The other columns keep the widths the user gave them
     // and clip, so they never grow on their own and the table always fits its panel.
     let columns = Columns::new(ui, "tree", NAME_MIN_WIDTH, &COLUMNS);
-    let mut table = columns.add_to(
-        TableBuilder::new(ui)
-            .id_salt("tree")
-            .striped(true)
-            .animate_scrolling(false)
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Center)),
-    );
-    if let Some(row) = scroll_row {
-        // Instant, and only as far as needed (no movement if the row is already visible).
-        table = table.scroll_to_row(row, None);
-    }
-    table
+    node_table(ui, "tree", &columns, view)
         .header(22.0, |mut header| {
             header.col(|ui| {
                 ui.strong("Name");
@@ -123,6 +105,34 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
         });
     view.tree_min_width = columns.chosen_width() + CHROME_WIDTH;
     columns.lines(ui);
+}
+
+/// The height of a table row.
+pub(super) fn row_height(ui: &egui::Ui) -> f32 {
+    ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0
+}
+
+/// A table of nodes (`view.rows`), scrolled to the selected one if it was just selected from
+/// elsewhere.
+pub(super) fn node_table<'a>(ui: &'a mut egui::Ui, id: &'static str, columns: &Columns, view: &mut View) -> TableBuilder<'a> {
+    let scroll_row = if std::mem::take(&mut view.scroll_to_selected) {
+        view.selected.and_then(|s| view.rows.iter().position(|&(id, _)| id == s))
+    } else {
+        None
+    };
+    let table = columns.add_to(
+        TableBuilder::new(ui)
+            .id_salt(id)
+            .striped(true)
+            .animate_scrolling(false)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center)),
+    );
+    match scroll_row {
+        // Instant, and only as far as needed (no movement if the row is already visible).
+        Some(row) => table.scroll_to_row(row, None),
+        None => table,
+    }
 }
 
 /// The icon shown before a node's name.

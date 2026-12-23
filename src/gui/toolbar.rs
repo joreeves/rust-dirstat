@@ -1,0 +1,166 @@
+//! The toolbar at the top of the window and the status bar at the bottom.
+
+use std::time::Duration;
+
+use eframe::egui::{self, Button, Color32, RichText};
+
+use super::App;
+use super::actions::{Action, ExportFormat};
+use crate::diff::Side;
+use crate::scan::Method;
+use crate::util::{format_count, format_size};
+
+impl App {
+    pub(super) fn toolbar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal_wrapped(|ui| {
+            let idle = !self.busy();
+            let current = self.current();
+            let ready = idle && current.is_some();
+            if ui.add_enabled(idle, Button::new("📂 Open folder…")).clicked() {
+                actions.push(Action::ChooseFolder);
+            }
+            ui.add_enabled_ui(idle, |ui| {
+                // Stays open while drives are ticked; closes when a scan starts.
+                let config = egui::containers::menu::MenuConfig::new()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                egui::containers::menu::MenuButton::new("💽 Drives").config(config).ui(ui, |ui| {
+                    ui.label(RichText::new("Tick the drives to scan, then click Scan selected drives.").weak());
+                    ui.add_space(4.0);
+                    for d in &self.drives {
+                        // Clicking the row only (un)ticks it; scans start from the buttons below.
+                        let mut ticked = self.selected_drives.contains(&d.root);
+                        let label = format!(
+                            "{}   {} free of {}   {}",
+                            d.root.display(),
+                            format_size(d.free),
+                            format_size(d.total),
+                            d.filesystem
+                        );
+                        if ui.checkbox(&mut ticked, label).changed() {
+                            actions.push(Action::ToggleDrive(d.root.clone()));
+                        }
+                    }
+                    ui.separator();
+                    if self.multi_drive_buttons(ui, actions) {
+                        ui.close();
+                    }
+                });
+            });
+            if ui.add_enabled(idle, Button::new("↔ Compare…")).on_hover_text("Compare two drives or folders").clicked() {
+                actions.push(Action::OpenCompare);
+            }
+            ui.separator();
+            if ui.add_enabled(ready, Button::new("⟳ Rescan")).on_hover_text("Scan the same location again").clicked() {
+                actions.push(Action::RescanAll);
+            }
+            let can_go_up = current.is_some_and(|(t, v)| v.selected.is_some_and(|s| t.node(s).parent.is_some()));
+            if ui.add_enabled(can_go_up, Button::new("⬆ Up")).on_hover_text("Select the parent folder").clicked() {
+                actions.push(Action::SelectParent);
+            }
+            let zoomed = current.is_some_and(|(t, v)| v.zoom != t.root());
+            if ui.add_enabled(zoomed, Button::new("🔍 Zoom out")).on_hover_text("Show the parent folder in the treemap").clicked() {
+                actions.push(Action::ZoomOut);
+            }
+            ui.add_enabled_ui(ready, |ui| {
+                ui.menu_button("💾 Export", |ui| {
+                    if self.compared.is_some() {
+                        if ui.button("CSV (one row per difference)…").clicked() {
+                            actions.push(Action::Export(ExportFormat::Csv));
+                            ui.close();
+                        }
+                        return;
+                    }
+                    if ui.button("CSV (one row per file and folder)…").clicked() {
+                        actions.push(Action::Export(ExportFormat::Csv));
+                        ui.close();
+                    }
+                    if ui.button("JSON (nested tree)…").clicked() {
+                        actions.push(Action::Export(ExportFormat::Json));
+                        ui.close();
+                    }
+                });
+            });
+            ui.separator();
+            ui.label("Scan method:");
+            ui.add_enabled_ui(idle, |ui| {
+                egui::ComboBox::from_id_salt("method").selected_text(self.method.to_string()).show_ui(ui, |ui| {
+                    for (m, hint) in [
+                        (Method::Auto, "MFT when possible, otherwise folder walk"),
+                        (Method::Mft, "Read the NTFS Master File Table (administrator)"),
+                        (Method::Walk, "Walk folders (works everywhere)"),
+                    ] {
+                        if ui.selectable_label(self.method == m, m.to_string()).on_hover_text(hint).clicked() {
+                            actions.push(Action::SetMethod(m));
+                        }
+                    }
+                });
+            });
+            if !self.elevated
+                && cfg!(windows)
+                && ui.button("🛡 Restart as administrator").on_hover_text("Enables the fast NTFS MFT scan").clicked()
+            {
+                actions.push(Action::Elevate);
+            }
+        });
+    }
+
+    pub(super) fn status_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            if let Some(l) = &self.loaded {
+                let t = &l.tree;
+                let root = t.node(t.root());
+                let totals = format!("{}  •  {} files  •  {} folders", format_size(root.size), format_count(root.files), format_count(root.dirs));
+                if l.view.scanning {
+                    ui.label(format!("{totals}  •  so far"));
+                } else {
+                    ui.label(format!("{totals}  •  {} in {:.1} s", t.info.method, t.info.elapsed.as_secs_f64()));
+                }
+                if t.info.unreadable > 0 {
+                    ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(t.info.unreadable))).color(Color32::from_rgb(230, 160, 40)));
+                }
+                if let Some(sel) = l.view.selected.filter(|&s| t.is_reachable(s)) {
+                    ui.separator();
+                    let n = t.node(sel);
+                    let path = t.path_of(sel).map(|p| p.display().to_string()).unwrap_or_else(|| n.name.to_string());
+                    ui.label(format!("{}  ({})", path, format_size(n.size)));
+                }
+            } else if let Some(c) = &self.compared {
+                let d = &c.diff;
+                let (lm, rm) = (d.left.info.method, d.right.info.method);
+                let method = if lm == rm { lm.to_string() } else { format!("{lm} + {rm}") };
+                ui.label(format!(
+                    "Left {}  •  Right {}  •  {} differences  •  {} in {:.1} s",
+                    format_size(d.left.size),
+                    format_size(d.right.size),
+                    format_count(u64::from(d.changes())),
+                    method,
+                    d.elapsed.as_secs_f64()
+                ));
+                let unreadable = d.left.info.unreadable + d.right.info.unreadable;
+                if unreadable > 0 {
+                    ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(unreadable))).color(Color32::from_rgb(230, 160, 40)));
+                }
+                if let Some(sel) = c.view.selected {
+                    ui.separator();
+                    let e = d.entry(sel);
+                    let side = |s: Side| if e.on(s) { format_size(e.size(s)) } else { "—".to_owned() };
+                    ui.label(format!("{}  (left {}, right {})", d.display_path(sel), side(Side::Left), side(Side::Right)));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(if self.elevated { "Administrator" } else { "Standard user" }).weak());
+                if let Some(release) = &self.update {
+                    ui.separator();
+                    self.update_notice(ui, release, actions);
+                }
+                if let Some(m) = &self.message
+                    && m.at.elapsed() < Duration::from_secs(15)
+                {
+                    ui.separator();
+                    let color = if m.error { Color32::from_rgb(235, 90, 70) } else { ui.visuals().text_color() };
+                    ui.label(RichText::new(&m.text).color(color));
+                }
+            });
+        });
+    }
+}
