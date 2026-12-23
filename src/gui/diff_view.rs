@@ -68,7 +68,7 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
                     } else {
                         ui.add_space(18.0);
                     }
-                    let mut text = RichText::new(format!("{} {}", icon(n), n.name));
+                    let mut text = RichText::new(format!("{} {}", icon(n), n.name()));
                     if same {
                         text = text.weak();
                     }
@@ -201,7 +201,7 @@ pub fn context_menu(ui: &mut egui::Ui, diff: &Diff, id: NodeId, actions: &mut Ve
 pub fn tooltip(ui: &mut egui::Ui, diff: &Diff, id: NodeId) {
     let n = diff.tree.node(id);
     let e = diff.entry(id);
-    ui.strong(&*n.name);
+    ui.strong(n.name());
     ui.label(RichText::new(diff.display_path(id)).monospace().weak());
     ui.label(format!("Left: {}    Right: {}", side_size(diff, id, Side::Left), side_size(diff, id, Side::Right)));
     ui.horizontal(|ui| {

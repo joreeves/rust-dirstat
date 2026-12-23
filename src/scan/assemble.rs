@@ -101,7 +101,7 @@ impl<'a> Feed<'a> {
                 stack.extend(subdirs.zip(first_subdir..).map(|(&c, key)| (c, key)));
                 let entries = part.iter().map(|&c| {
                     let n = tree.node(c);
-                    Entry { name: n.name.to_string(), size: n.size, flags: n.flags }
+                    Entry { name: n.name().to_string(), size: n.size, flags: n.flags }
                 });
                 self.send(Event::Listing(Listing {
                     dir: key,
@@ -297,11 +297,11 @@ mod tests {
     }
 
     fn find(tree: &Tree, name: &str) -> NodeId {
-        tree.preorder(tree.root(), None).map(|(id, _)| id).find(|&id| &*tree.node(id).name == name).unwrap()
+        tree.preorder(tree.root(), None).map(|(id, _)| id).find(|&id| tree.node(id).name() == name).unwrap()
     }
 
     fn names(tree: &Tree, id: NodeId) -> Vec<&str> {
-        tree.node(id).children.iter().map(|&c| &*tree.node(c).name).collect()
+        tree.node(id).children.iter().map(|&c| tree.node(c).name()).collect()
     }
 
     /// Everything a tree shows, for comparing two trees built in different ways.
@@ -309,7 +309,7 @@ mod tests {
         let nodes = tree.preorder(tree.root(), None).map(|(id, depth)| {
             let n = tree.node(id);
             let ext = tree.ext(n.ext).map(|e| &*e.name);
-            format!("{depth} {} {} {} {} {:#x} {ext:?}", n.name, n.size, n.files, n.dirs, n.flags)
+            format!("{depth} {} {} {} {} {:#x} {ext:?}", n.name(), n.size, n.files, n.dirs, n.flags)
         });
         let exts = tree.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| format!("ext {} {} {}", e.name, e.bytes, e.files));
         nodes.chain(exts).collect()
@@ -352,7 +352,7 @@ mod tests {
     fn several_locations_share_a_virtual_root() {
         let paths = [PathBuf::from("C:\\"), PathBuf::from("D:\\")];
         let (mut tree, mut assembly) = Assembly::new(&paths);
-        assert_eq!(&*tree.node(tree.root()).name, "C:\\ + D:\\");
+        assert_eq!(tree.node(tree.root()).name(), "C:\\ + D:\\");
         assembly.apply(&mut tree, Event::Root { part: 0, path: "C:\\".into(), key: 0 });
         assembly.apply(&mut tree, listing(0, 1, vec![file("pagefile.sys", 100), dir("Users")]));
         assembly.apply(&mut tree, listing(1, 2, vec![file("a.txt", 5)]));
@@ -365,7 +365,7 @@ mod tests {
         assembly.finish(&mut tree);
 
         let root = tree.node(tree.root());
-        assert_eq!(&*root.name, "C:\\ + D:\\");
+        assert_eq!(root.name(), "C:\\ + D:\\");
         assert!(root.is_synthetic());
         assert_eq!((root.size, root.files, root.dirs), (1105, 3, 3));
         assert_eq!(tree.path_of(tree.root()), None);
@@ -433,7 +433,7 @@ mod tests {
 
         assert!(!tree.is_reachable(old_root));
         let root = tree.node(tree.root());
-        assert_eq!(&*root.name, "C:\\");
+        assert_eq!(root.name(), "C:\\");
         assert!(!root.is_synthetic());
         assert_eq!(tree.root_path(), Path::new("C:\\"));
         assert_eq!(tree.path_of(find(&tree, "a.txt")).unwrap(), PathBuf::from("C:\\a.txt"));
@@ -499,7 +499,7 @@ mod tests {
                 .skip(1)
                 .map(|(id, depth)| {
                     let n = tree.node(id);
-                    format!("{depth} {} {} {} {} {:#x}", n.name, n.size, n.files, n.dirs, n.flags)
+                    format!("{depth} {} {} {} {} {:#x}", n.name(), n.size, n.files, n.dirs, n.flags)
                 })
                 .collect()
         };

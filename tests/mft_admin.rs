@@ -24,8 +24,8 @@ fn listing(tree: &Tree) -> BTreeMap<String, (bool, bool, u64)> {
         let n = tree.node(id);
         let path = match paths.last() {
             None => String::new(),
-            Some(p) if p.is_empty() => n.name.to_string(),
-            Some(p) => format!("{p}\\{}", n.name),
+            Some(p) if p.is_empty() => n.name().to_string(),
+            Some(p) => format!("{p}\\{}", n.name()),
         };
         if depth > 0 {
             out.insert(path.clone(), (n.is_dir(), n.is_link(), n.size));

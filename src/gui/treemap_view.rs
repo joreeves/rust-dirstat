@@ -149,7 +149,7 @@ pub fn show(ui: &mut egui::Ui, source: &Source, view: &mut View, tm: &mut Treema
     ui.horizontal(|ui| {
         ui.strong("Treemap");
         let zoom_path = match source {
-            Source::Scan(_) => tree.path_of(view.zoom).map(|p| p.display().to_string()).unwrap_or_else(|| tree.node(view.zoom).name.to_string()),
+            Source::Scan(_) => tree.path_of(view.zoom).map(|p| p.display().to_string()).unwrap_or_else(|| tree.node(view.zoom).name().to_string()),
             Source::Diff(diff) => diff.display_path(view.zoom),
         };
         ui.label(RichText::new(zoom_path).monospace());
@@ -268,8 +268,8 @@ fn tooltip(ui: &mut egui::Ui, tree: &Tree, zoom: NodeId, layout: &Layout, i: usi
     let item = &layout.items[i];
     let n = tree.node(item.node);
     let zoom_size = tree.node(zoom).size;
-    let path = tree.path_of(item.node).map(|p| p.display().to_string()).unwrap_or_else(|| n.name.to_string());
-    ui.strong(&*n.name);
+    let path = tree.path_of(item.node).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
+    ui.strong(n.name());
     ui.label(RichText::new(path).monospace().weak());
     ui.label(format!("{}  ({:.2}% of view)", format_size(n.size), percent(n.size, zoom_size)));
     if n.is_dir() {

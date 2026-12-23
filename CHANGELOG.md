@@ -6,6 +6,11 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Scan results take up less memory. A scan of 1.9 million files and folders now needs 126 MB at
+  most instead of 252 MB. Where names are long, as in `C:\Windows`, it saves about a quarter.
+
 ## [0.6.7] - 2026-12-24
 
 ### Changed

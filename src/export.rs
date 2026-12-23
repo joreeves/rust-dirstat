@@ -37,16 +37,16 @@ pub fn write_csv<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>, 
     let base_path = tree.path_of(from).map(|p| p.display().to_string());
     // A multi-drive tree's virtual root has no path; its children ("C:\", "D:\") are absolute.
     let virtual_root = base_path.is_none() && from == tree.root();
-    let base = base_path.unwrap_or_else(|| tree.node(from).name.to_string());
+    let base = base_path.unwrap_or_else(|| tree.node(from).name().to_string());
     let mut paths: Vec<String> = Vec::new();
     for (id, depth) in tree.preorder(from, max_depth) {
         let n = tree.node(id);
         paths.truncate(depth);
         let path = match paths.last() {
             None => base.clone(),
-            Some(_) if virtual_root && depth == 1 => n.name.to_string(),
+            Some(_) if virtual_root && depth == 1 => n.name().to_string(),
             Some(parent) if n.flags & flags::GROUP != 0 => parent.clone(),
-            Some(parent) => join(parent, &n.name),
+            Some(parent) => join(parent, n.name()),
         };
         let (files, folders) = if n.is_dir() { (n.files.to_string(), n.dirs.to_string()) } else { (String::new(), String::new()) };
         w.write_record([
@@ -86,7 +86,7 @@ pub fn write_diff_csv<W: Write>(diff: &Diff, out: W) -> anyhow::Result<()> {
             &difference,
             &depth.to_string(),
         ])?;
-        let children = &tree.node(id).children;
+        let children = tree.node(id).children;
         stack.extend(children.iter().rev().filter(|&&c| diff.entry(c).changes > 0).map(|&c| (c, depth + 1)));
     }
     w.flush()?;
@@ -133,7 +133,7 @@ impl Serialize for JsonNode<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let n = self.tree.node(self.id);
         let mut m = s.serialize_map(None)?;
-        m.serialize_entry("name", &*n.name)?;
+        m.serialize_entry("name", n.name())?;
         m.serialize_entry("type", kind(self.tree, self.id))?;
         m.serialize_entry("size", &n.size)?;
         if n.is_dir() {
@@ -160,7 +160,7 @@ struct JsonChildren<'a> {
 
 impl Serialize for JsonChildren<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let children = &self.tree.node(self.id).children;
+        let children = self.tree.node(self.id).children;
         let mut seq = s.serialize_seq(Some(children.len()))?;
         for &c in children {
             seq.serialize_element(&JsonNode { tree: self.tree, id: c, depth_left: self.depth_left })?;

@@ -155,7 +155,7 @@ impl Outline {
                 NO_EXT
             });
             // An empty folder is drawn like a file: it has no items to give tiles to.
-            let children: &[NodeId] = if n.is_dir() && n.size > 0 { &n.children } else { &[] };
+            let children: &[NodeId] = if n.is_dir() && n.size > 0 { n.children } else { &[] };
             (children, if n.is_dir() { UNSETTLED } else { n.ext })
         };
         let (kids, up) = add(&mut o, tree.root());
@@ -433,7 +433,7 @@ mod tests {
     }
 
     fn named(t: &Tree, name: &str) -> NodeId {
-        t.preorder(t.root(), None).map(|(id, _)| id).find(|&id| &*t.node(id).name == name).unwrap()
+        t.preorder(t.root(), None).map(|(id, _)| id).find(|&id| t.node(id).name() == name).unwrap()
     }
 
     #[test]
@@ -443,7 +443,7 @@ mod tests {
         // The root, d, a.mp4 and all 5,001 files in d (each tiny file is under 0.01 px²).
         assert_eq!(lay.items.len(), 3 + 5001);
         // Zero-size nodes get no tile.
-        assert!(lay.items.iter().all(|i| &*t.node(i.node).name != "zero"));
+        assert!(lay.items.iter().all(|i| t.node(i.node).name() != "zero"));
         // Leaves tile the full area.
         let leaf_area: f32 = lay.items.iter().filter(|i| i.is_leaf()).map(|i| i.rect.area()).sum();
         assert!((leaf_area - 400.0 * 300.0).abs() < 1.0);
@@ -452,7 +452,7 @@ mod tests {
             for x in (0..400).step_by(7) {
                 let i = lay.hit_test(x as f32 + 0.5, y as f32 + 0.5).unwrap();
                 let n = t.node(lay.items[i].node);
-                assert!(n.is_file(), "({x}, {y}) shows {}", n.name);
+                assert!(n.is_file(), "({x}, {y}) shows {}", n.name());
             }
         }
         // find() maps a file, large or tiny, to its own tile.
@@ -508,7 +508,7 @@ mod tests {
         };
         for zoom in [t.root(), named(&t, "d"), named(&t, "huge.bin"), named(&t, "tiny7.log")] {
             for (w, h) in [(400.0, 300.0), (37.0, 911.0), (2.0, 1.0)] {
-                assert!(same(&outline.layout(&t, zoom, w, h), &layout(&t, zoom, w, h)), "{} at {w} x {h}", t.node(zoom).name);
+                assert!(same(&outline.layout(&t, zoom, w, h), &layout(&t, zoom, w, h)), "{} at {w} x {h}", t.node(zoom).name());
             }
         }
         // Something without a size isn't in the outline, and is one empty tile when zoomed into.
@@ -542,7 +542,7 @@ mod tests {
         let outline = Outline::new(&t);
         for id in [t.root(), named(&t, "dot"), named(&t, "inner")] {
             let at = outline.find(&t, id).unwrap();
-            assert_eq!(outline.colors[at], t.dominant_ext(id), "{}", t.node(id).name);
+            assert_eq!(outline.colors[at], t.dominant_ext(id), "{}", t.node(id).name());
         }
         assert_eq!(outline.find(&t, named(&t, "empty")), None);
         assert_eq!(outline.layout(&t, named(&t, "empty"), 50.0, 50.0).items[0].color_ext, NO_EXT);

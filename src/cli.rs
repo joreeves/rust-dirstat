@@ -23,7 +23,7 @@ pub struct ReportOptions {
 pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> io::Result<()> {
     let root = tree.node(tree.root());
     let info = &tree.info;
-    let title = tree.path_of(tree.root()).map(|p| p.display().to_string()).unwrap_or_else(|| root.name.to_string());
+    let title = tree.path_of(tree.root()).map(|p| p.display().to_string()).unwrap_or_else(|| root.name().to_string());
     writeln!(
         out,
         "{}  {} in {} files, {} folders",
@@ -66,7 +66,7 @@ pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> 
         writeln!(out, "\nLargest files:")?;
         for id in largest_files(tree, opts.files) {
             let n = tree.node(id);
-            let path = tree.path_of(id).map(|p| p.display().to_string()).unwrap_or_else(|| n.name.to_string());
+            let path = tree.path_of(id).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
             writeln!(out, "{:>11}  {}", format_size(n.size), path)?;
         }
     }
@@ -78,7 +78,7 @@ fn print_children(tree: &Tree, dir: NodeId, level: usize, opts: &ReportOptions, 
     let children = &parent.children;
     for &c in children.iter().take(opts.top) {
         let n = tree.node(c);
-        let name = if n.is_dir() { format!("{}\\", n.name) } else { n.name.to_string() };
+        let name = if n.is_dir() { format!("{}\\", n.name()) } else { n.name().to_string() };
         let files = if n.is_dir() { format_count(n.files) } else { String::new() };
         writeln!(
             out,
@@ -191,7 +191,7 @@ fn print_diff_children(diff: &Diff, dir: NodeId, level: usize, opts: &DiffReport
     for &c in children.iter().take(opts.top) {
         let n = tree.node(c);
         let e = diff.entry(c);
-        let name = if n.is_dir() { format!("{}\\", n.name) } else { n.name.to_string() };
+        let name = if n.is_dir() { format!("{}\\", n.name()) } else { n.name().to_string() };
         let size = |side: Side| if e.on(side) { format_size(e.size(side)) } else { "-".to_owned() };
         let what = diff.status_text(c).to_lowercase();
         writeln!(
@@ -248,7 +248,7 @@ mod tests {
         assert!(text.contains("… 1 more"));
         assert!(text.contains(".iso"));
         let ids = largest_files(&t, 2);
-        assert_eq!(ids.iter().map(|&i| &*t.node(i).name).collect::<Vec<_>>(), ["a.iso", "b.mp4"]);
+        assert_eq!(ids.iter().map(|&i| t.node(i).name()).collect::<Vec<_>>(), ["a.iso", "b.mp4"]);
     }
 
     #[test]

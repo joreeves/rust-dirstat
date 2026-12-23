@@ -186,11 +186,11 @@ fn keys<'a>(tree: &'a Tree, dir: NodeId, out: &mut Vec<Key<'a>>) {
     out.clear();
     out.extend(tree.node(dir).children.iter().map(|&id| {
         let n = tree.node(id);
-        let name = if n.name.chars().any(char::is_uppercase) { Cow::Owned(n.name.to_lowercase()) } else { Cow::Borrowed(&*n.name) };
+        let name = if n.name().chars().any(char::is_uppercase) { Cow::Owned(n.name().to_lowercase()) } else { Cow::Borrowed(n.name()) };
         Key { name, dir: n.is_dir(), id }
     }));
     // Names that differ only in case on the same side pair up in name order.
-    out.sort_unstable_by(|a, b| key_order(a, b).then_with(|| tree.node(a.id).name.cmp(&tree.node(b.id).name)));
+    out.sort_unstable_by(|a, b| key_order(a, b).then_with(|| tree.node(a.id).name().cmp(tree.node(b.id).name())));
 }
 
 fn key_order(a: &Key<'_>, b: &Key<'_>) -> Ordering {
@@ -222,7 +222,7 @@ impl Builder {
                 Side::Left => (n.size, 0, Status::OnlyLeft),
                 Side::Right => (0, n.size, Status::OnlyRight),
             };
-            let new = self.add(parent, &n.name, n.size, n.flags, Entry { left, right, changes: 0, status });
+            let new = self.add(parent, n.name(), n.size, n.flags, Entry { left, right, changes: 0, status });
             stack.extend(n.children.iter().map(|&c| (c, new)));
         }
     }
@@ -269,7 +269,7 @@ impl Diff {
                         let entry = Entry { left: ln.size, right: rn.size, changes: 0, status: Status::of_sizes(ln.size, rn.size) };
                         // A folder's size comes from its contents once the tree is finalized.
                         let size = if ln.is_dir() { 0 } else { ln.size.abs_diff(rn.size) };
-                        let id = b.add(parent, &ln.name, size, ln.flags | rn.flags, entry);
+                        let id = b.add(parent, ln.name(), size, ln.flags | rn.flags, entry);
                         if ln.is_dir() {
                             stack.push((lc, rc, id));
                         }
@@ -364,7 +364,7 @@ impl Diff {
     pub fn display_path(&self, id: NodeId) -> String {
         match self.relative_path(id) {
             Some(p) if !p.as_os_str().is_empty() => p.display().to_string(),
-            _ => self.tree.node(id).name.to_string(),
+            _ => self.tree.node(id).name().to_string(),
         }
     }
 }
@@ -515,7 +515,7 @@ mod tests {
 
         // A file and a folder with the same name are two different items.
         let clashes: Vec<Status> =
-            t.node(t.root()).children.iter().filter(|&&c| &*t.node(c).name == "clash").map(|&c| d.entry(c).status).collect();
+            t.node(t.root()).children.iter().filter(|&&c| t.node(c).name() == "clash").map(|&c| d.entry(c).status).collect();
         assert_eq!(clashes.len(), 2);
         assert!(clashes.contains(&Status::OnlyLeft) && clashes.contains(&Status::OnlyRight));
 
@@ -525,7 +525,7 @@ mod tests {
 
         // Children sort by bytes that differ, so the biggest difference comes first.
         let first = t.node(t.root()).children[0];
-        assert_eq!(&*t.node(first).name, "Photos");
+        assert_eq!(t.node(first).name(), "Photos");
         assert_eq!(t.node(t.root()).size, 1800 + 1000 + 300 + 40 + 7 + 9 + 20);
     }
 
