@@ -1,8 +1,8 @@
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
@@ -235,36 +235,53 @@ fn run_gui(paths: Vec<PathBuf>, compare: bool, method: Method) -> ExitCode {
     }
 }
 
-fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
-    let progress = Arc::new(Progress::new());
-    let show_progress = !args.quiet && std::io::stderr().is_terminal();
-    let paths = args.paths.clone();
-    let method = args.method;
-    let worker = {
-        let progress = progress.clone();
-        std::thread::spawn(move || scan::scan_many(&paths, method, &progress))
-    };
-    while !worker.is_finished() {
-        std::thread::sleep(Duration::from_millis(200));
-        if show_progress {
-            let total = progress.records_total.load(Ordering::Relaxed);
-            let records = (progress.records_done.load(Ordering::Relaxed) * 100)
-                .checked_div(total)
-                .map(|pct| format!("  MFT {pct}%"))
-                .unwrap_or_default();
-            eprint!(
-                "\r\x1b[2K{} files, {} folders, {}{}",
-                format_count(progress.files.load(Ordering::Relaxed)),
-                format_count(progress.dirs.load(Ordering::Relaxed)),
-                format_size(progress.bytes.load(Ordering::Relaxed)),
-                records
-            );
+/// Does `work` on a thread of its own and returns its result as soon as it is there. Until then,
+/// `status` is shown on stderr five times a second (unless `quiet`, or stderr isn't a terminal).
+fn with_progress<T: Send>(
+    quiet: bool,
+    status: impl Fn() -> String,
+    work: impl FnOnce() -> anyhow::Result<T> + Send,
+) -> anyhow::Result<T> {
+    let show = !quiet && std::io::stderr().is_terminal();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        let worker = s.spawn(move || {
+            let _ = tx.send(work());
+        });
+        let result = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(result) => break result,
+                Err(RecvTimeoutError::Timeout) if show => eprint!("\r\x1b[2K{}", status()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break Err(anyhow::anyhow!("the scan thread panicked")),
+            }
+        };
+        if show {
+            eprint!("\r\x1b[2K");
         }
-    }
-    if show_progress {
-        eprint!("\r\x1b[2K");
-    }
-    let tree = worker.join().map_err(|_| anyhow::anyhow!("scan thread panicked"))??;
+        // A panic has been turned into the error above.
+        let _ = worker.join();
+        result
+    })
+}
+
+fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
+    let progress = Progress::new();
+    let status = || {
+        let total = progress.records_total.load(Ordering::Relaxed);
+        let records = (progress.records_done.load(Ordering::Relaxed) * 100)
+            .checked_div(total)
+            .map(|pct| format!("  MFT {pct}%"))
+            .unwrap_or_default();
+        format!(
+            "{} files, {} folders, {}{}",
+            format_count(progress.files.load(Ordering::Relaxed)),
+            format_count(progress.dirs.load(Ordering::Relaxed)),
+            format_size(progress.bytes.load(Ordering::Relaxed)),
+            records
+        )
+    };
+    let tree = with_progress(args.quiet, status, || scan::scan_many(&args.paths, args.method, &progress))?;
 
     let mut out = std::io::stdout().lock();
     let opts = ReportOptions { top: args.top, depth: args.depth, extensions: args.extensions, files: args.files };
@@ -299,25 +316,12 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
 }
 
 fn run_diff(args: DiffArgs) -> anyhow::Result<()> {
-    let progress = [Arc::new(Progress::new()), Arc::new(Progress::new())];
-    let show_progress = !args.quiet && std::io::stderr().is_terminal();
-    let worker = {
-        let (progress, left, right, method) = (progress.clone(), args.left.clone(), args.right.clone(), args.method);
-        std::thread::spawn(move || diff::compare([&left, &right], method, [&progress[0], &progress[1]]))
+    let [left, right] = [Progress::new(), Progress::new()];
+    let side = |p: &Progress| {
+        format!("{} files, {}", format_count(p.files.load(Ordering::Relaxed)), format_size(p.bytes.load(Ordering::Relaxed)))
     };
-    while !worker.is_finished() {
-        std::thread::sleep(Duration::from_millis(200));
-        if show_progress {
-            let side = |p: &Progress| {
-                format!("{} files, {}", format_count(p.files.load(Ordering::Relaxed)), format_size(p.bytes.load(Ordering::Relaxed)))
-            };
-            eprint!("\r\x1b[2KLeft: {}   Right: {}", side(&progress[0]), side(&progress[1]));
-        }
-    }
-    if show_progress {
-        eprint!("\r\x1b[2K");
-    }
-    let diff = worker.join().map_err(|_| anyhow::anyhow!("compare thread panicked"))??;
+    let status = || format!("Left: {}   Right: {}", side(&left), side(&right));
+    let diff = with_progress(args.quiet, status, || diff::compare([&args.left, &args.right], args.method, [&left, &right]))?;
 
     let mut out = std::io::stdout().lock();
     let opts = DiffReportOptions { top: args.top, depth: args.depth, files: args.files };

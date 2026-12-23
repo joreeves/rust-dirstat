@@ -98,6 +98,8 @@ pub fn write_json<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>,
     let doc = JsonDoc { tree, from, max_depth };
     let mut ser = serde_json::Serializer::new(out);
     doc.serialize(&mut ser)?;
+    // The end of it can still be in `out`'s buffer, and dropping that would hide an error.
+    ser.into_inner().flush()?;
     Ok(())
 }
 
@@ -242,6 +244,34 @@ mod tests {
              old.log,file,only_left,3,,-3,1\n"
         );
         assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
+    /// Fails once `room` bytes have been written, as a full disk does.
+    struct FullDisk {
+        room: usize,
+    }
+
+    impl Write for FullDisk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.room {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.room -= buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_export_that_does_not_fit_on_the_disk_fails() {
+        // Everything fits in the buffer, so the disk only gets to see it at the very end.
+        let t = sample();
+        let full = || std::io::BufWriter::new(FullDisk { room: 10 });
+        assert!(write_csv(&t, t.root(), None, full()).is_err());
+        assert!(write_diff_csv(&Diff::new(&t, &t), full()).is_err());
+        assert!(write_json(&t, t.root(), None, full()).is_err());
     }
 
     #[test]

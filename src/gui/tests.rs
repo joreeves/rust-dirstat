@@ -1109,6 +1109,45 @@ fn the_highlighted_file_type_is_followed_while_a_scan_reorders_them() {
 }
 
 #[test]
+fn the_highlighted_file_type_is_followed_when_a_delete_reorders_them() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    let ext = |app: &App, name: &str| tree(app).exts().iter().position(|e| &*e.name == name).unwrap() as u32;
+    let (bin, dat) = (ext(h.state(), "bin"), ext(h.state(), "dat"));
+    assert_eq!((bin, dat), (0, 1), "big.bin is larger than nested.dat");
+    h.get_by_label(".dat").click();
+    wait(&mut h, "the highlight", |app| app.treemap.shown_highlight() == Some(Some(dat)));
+
+    // Without big.bin, .dat is the largest file type.
+    let big = node_named(h.state(), "big.bin");
+    let path = tree(h.state()).path_of(big).unwrap();
+    let epoch = h.state().epoch;
+    h.state_mut().finish_job(JobResult::Deleted { epoch, node: big, path, result: Ok(()) });
+    let app = h.state();
+    assert_eq!(&*tree(app).exts()[0].name, "dat", "the largest type comes first again");
+    assert_eq!(view(app).highlight_ext, Some(ext(app, "dat")), "still .dat");
+}
+
+#[test]
+fn the_highlighted_file_type_is_followed_when_a_rescan_reorders_them() {
+    let mut h = idle_harness();
+    played_tree(&mut h);
+    let highlighted = |app: &App| view(app).highlight_ext.map(|ext| tree(app).exts()[ext as usize].name.to_string());
+    let largest = |app: &App| tree(app).exts()[0].name.to_string();
+    h.get_by_label(".txt").click();
+    h.run_steps(2);
+    assert_eq!((largest(h.state()), highlighted(h.state())), ("mkv".into(), Some("txt".into())));
+
+    // Emptying the folder with the .mkv file makes .txt the largest type; cancelling undoes it.
+    let video = node_named(h.state(), "video");
+    let (tx, _progress) = played_rescan(&mut h, video);
+    assert_eq!((largest(h.state()), highlighted(h.state())), ("txt".into(), Some("txt".into())));
+    finish_scan(&tx, Err(Cancelled.into()));
+    wait(&mut h, "the cancelled rescan", |app| app.scan.is_none());
+    assert_eq!((largest(h.state()), highlighted(h.state())), ("mkv".into(), Some("txt".into())));
+}
+
+#[test]
 fn a_result_for_an_earlier_tree_is_not_applied() {
     let fx = fixture();
     let mut h = start(&fx.root);

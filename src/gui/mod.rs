@@ -798,6 +798,9 @@ impl App {
                     if tree.is_reachable(node) {
                         let parent = tree.node(node).parent;
                         tree.remove(node);
+                        if let Some(remap) = tree.sort_exts() {
+                            l.view.remap_exts(&remap);
+                        }
                         l.view.validate(tree);
                         if l.view.selected.is_none() {
                             l.view.selected = parent;
