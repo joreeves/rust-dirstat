@@ -308,10 +308,10 @@ mod tests {
     fn outline(tree: &Tree) -> Vec<String> {
         let nodes = tree.preorder(tree.root(), None).map(|(id, depth)| {
             let n = tree.node(id);
-            let ext = tree.exts().get(n.ext as usize).map(|e| &*e.name);
+            let ext = tree.ext(n.ext).map(|e| &*e.name);
             format!("{depth} {} {} {} {} {:#x} {ext:?}", n.name, n.size, n.files, n.dirs, n.flags)
         });
-        let exts = tree.exts().iter().filter(|e| e.files > 0).map(|e| format!("ext {} {} {}", e.name, e.bytes, e.files));
+        let exts = tree.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| format!("ext {} {} {}", e.name, e.bytes, e.files));
         nodes.chain(exts).collect()
     }
 
@@ -344,8 +344,8 @@ mod tests {
         assert_eq!(tree.info.method, "walk");
         assert_eq!(tree.info.unreadable, 1);
         assert_eq!(tree.info.note.as_deref(), Some("MFT unavailable: not elevated"));
-        assert_eq!(&*tree.exts()[0].name, "bin");
-        assert_eq!((tree.exts()[1].bytes, tree.exts()[1].files), (30, 2));
+        let exts: Vec<_> = tree.exts_by_size().map(|(_, e)| (&*e.name, e.bytes, e.files)).collect();
+        assert_eq!(exts, [("bin", 50, 1), ("txt", 30, 2)]);
     }
 
     #[test]
@@ -375,7 +375,7 @@ mod tests {
         assert_eq!(tree.info.method, "MFT + walk");
         assert_eq!(tree.info.elapsed, Duration::from_secs(2));
         assert_eq!(tree.info.note.as_deref(), Some("D:\\: MFT unavailable"));
-        assert_eq!(&*tree.exts()[0].name, "mkv");
+        assert_eq!(tree.exts_by_size().next().map(|(_, e)| &*e.name), Some("mkv"));
     }
 
     #[test]
@@ -416,7 +416,6 @@ mod tests {
 
         // Put back instead, the folder holds what it held before.
         tree.put_back(small, held);
-        tree.sort_exts();
         assert_eq!(outline(&tree), outline(&scan(vec![file("s.txt", 20)], None)));
         assert!(tree.is_reachable(old));
     }

@@ -124,8 +124,8 @@ const GROW_BUDGET: Duration = Duration::from_millis(8);
 /// While a scan runs, the treemap is redrawn at most this often. The thread that draws it
 /// reads the tree, which can't grow meanwhile, so slow drawing makes it rarer still.
 const LIVE_TREEMAP_INTERVAL: Duration = Duration::from_millis(400);
-/// While a scan runs, the file types are put back in order of size at most this often. That
-/// goes over every file, so a big tree makes it rarer still.
+/// While a scan runs, the file types are put back in order of size at most this often, so that
+/// the list can be read.
 const LIVE_TYPES_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the scan thread sends the window.
@@ -241,11 +241,6 @@ impl View {
         self.rows_dirty = true;
     }
 
-    /// Follows the highlighted file type to its new place after [`Tree::sort_exts`].
-    fn remap_exts(&mut self, remap: &[u32]) {
-        self.highlight_ext = self.highlight_ext.and_then(|ext| remap.get(ext as usize).copied());
-    }
-
     /// Drops references to nodes that are no longer part of the tree.
     fn validate(&mut self, tree: &Tree) {
         if self.selected.is_some_and(|s| !tree.is_reachable(s)) {
@@ -335,6 +330,11 @@ pub struct App {
     jobs_tx: Sender<JobResult>,
     jobs_rx: Receiver<JobResult>,
     jobs_running: usize,
+    /// Results of jobs that change the tree, waiting until nothing else reads it.
+    finished: Vec<JobResult>,
+    /// A folder to rescan as soon as nothing else reads the tree, and the [`Self::epoch`] it
+    /// belongs to.
+    rescan_waiting: Option<(u64, NodeId)>,
     confirm_delete: Option<NodeId>,
     message: Option<Message>,
     /// A newer release, once the background update check has found one.
@@ -374,6 +374,8 @@ impl App {
             jobs_tx,
             jobs_rx,
             jobs_running: 0,
+            finished: Vec::new(),
+            rescan_waiting: None,
             confirm_delete: None,
             message: None,
             update: None,
@@ -471,12 +473,20 @@ impl App {
         self.show_scan(paths, progress, rx);
     }
 
+    /// Takes the scan or comparison off the screen. Freeing a tree of millions of items takes
+    /// long enough to notice, so that happens on a thread of its own.
+    fn discard(&mut self) {
+        self.treemap.reset();
+        let old = (self.loaded.take(), self.compared.take());
+        if old.0.is_some() || old.1.is_some() {
+            // (If the thread can't be started, it is freed right here.)
+            let _ = std::thread::Builder::new().name("discard".into()).spawn(move || drop(old));
+        }
+    }
+
     /// Puts a scan on screen: a tree that starts out empty and grows from what `rx` delivers.
     fn show_scan(&mut self, paths: Vec<PathBuf>, progress: Arc<Progress>, rx: Receiver<ScanMessage>) {
-        // Free the old tree before building a new one.
-        self.loaded = None;
-        self.compared = None;
-        self.treemap.reset();
+        self.discard();
         self.confirm_delete = None;
         self.epoch += 1;
         let (tree, assembly) = Assembly::new(&paths);
@@ -491,7 +501,12 @@ impl App {
         if self.busy() {
             return;
         }
-        let Some(loaded) = &self.loaded else { return };
+        // A delete that is still running may be inside the folder, and an export reads the tree.
+        if self.jobs_running > 0 {
+            self.info("Rescanning has to wait until the delete or export that is running has finished");
+            return;
+        }
+        let Some(loaded) = &mut self.loaded else { return };
         let tree = &loaded.tree;
         if id == tree.root() {
             // Everything on screen: scan it like any location, into a tree of its own. (A root
@@ -500,6 +515,12 @@ impl App {
             return self.start_scan(paths, ctx);
         }
         let Some(path) = tree.path_of(id).filter(|_| tree.is_reachable(id) && tree.node(id).is_dir()) else { return };
+        if Arc::get_mut(&mut loaded.tree).is_none() {
+            // The treemap is being drawn from the tree, which takes a moment. [`Self::poll`]
+            // comes back here.
+            self.rescan_waiting = Some((self.epoch, id));
+            return;
+        }
         let progress = Arc::new(Progress::new());
         let (tx, rx) = mpsc::channel();
         let (thread_progress, thread_path, ctx2) = (progress.clone(), path.clone(), ctx.clone());
@@ -522,11 +543,9 @@ impl App {
     /// first scan. Everything around it stays.
     fn show_rescan(&mut self, id: NodeId, path: PathBuf, progress: Arc<Progress>, rx: Receiver<ScanMessage>) {
         let Some(loaded) = &mut self.loaded else { return };
+        // Nothing else reads the tree: [`Self::start_rescan`] waited for that.
         let tree = Arc::make_mut(&mut loaded.tree);
         let held = tree.empty(id);
-        if let Some(remap) = tree.sort_exts() {
-            loaded.view.remap_exts(&remap);
-        }
         loaded.view.validate(tree);
         loaded.view.scanning = true;
         self.treemap.invalidate();
@@ -544,6 +563,11 @@ impl App {
         };
         let mut outcome = None;
         if job.progress.is_cancelled() {
+            // Putting a rescanned folder back changes the tree: wait until the treemap has been
+            // drawn from it.
+            if job.refill.is_some() && Arc::get_mut(&mut loaded.tree).is_none() {
+                return;
+            }
             // The tree is about to be thrown away, so what was found for it is dropped unread.
             loop {
                 match job.rx.try_recv() {
@@ -589,11 +613,8 @@ impl App {
             }
             if outcome.is_none() {
                 if grew && now >= job.sort_types_at {
-                    let start = Instant::now();
-                    if let Some(remap) = tree.sort_exts() {
-                        loaded.view.remap_exts(&remap);
-                    }
-                    job.sort_types_at = Instant::now() + (start.elapsed() * 20).max(LIVE_TYPES_INTERVAL);
+                    tree.sort_exts();
+                    job.sort_types_at = now + LIVE_TYPES_INTERVAL;
                 }
                 if job.treemap_stale && now >= job.redraw_treemap_at {
                     self.treemap.invalidate();
@@ -608,9 +629,6 @@ impl App {
             (Ok(()), refill) => {
                 // Nothing else holds the tree: it was free to grow a moment ago.
                 let tree = Arc::make_mut(&mut loaded.tree);
-                if let Some(remap) = tree.sort_exts() {
-                    loaded.view.remap_exts(&remap);
-                }
                 job.assembly.finish(tree);
                 // If only one of several locations could be scanned, it is the root now.
                 loaded.view.expanded.insert(tree.root());
@@ -627,9 +645,6 @@ impl App {
                 // Half of a folder's new contents are no use: it gets back what it held.
                 let tree = Arc::make_mut(&mut loaded.tree);
                 tree.put_back(folder, held);
-                if let Some(remap) = tree.sort_exts() {
-                    loaded.view.remap_exts(&remap);
-                }
                 loaded.view.validate(tree);
                 loaded.view.scanning = false;
                 self.treemap.invalidate();
@@ -640,8 +655,7 @@ impl App {
                 }
             }
             (Err(e), None) => {
-                self.loaded = None;
-                self.treemap.reset();
+                self.discard();
                 if e.is::<Cancelled>() {
                     self.info("Scan cancelled");
                 } else {
@@ -656,9 +670,7 @@ impl App {
         if self.busy() {
             return;
         }
-        self.loaded = None;
-        self.compared = None;
-        self.treemap.reset();
+        self.discard();
         self.confirm_delete = None;
         self.compare_dialog = None;
         self.epoch += 1;
@@ -771,9 +783,15 @@ impl App {
                 }
             }
         }
-        while let Ok(result) = self.jobs_rx.try_recv() {
-            self.jobs_running = self.jobs_running.saturating_sub(1);
-            self.finish_job(result);
+        self.finished.extend(self.jobs_rx.try_iter());
+        for result in std::mem::take(&mut self.finished) {
+            match self.finish_job(result) {
+                Some(waiting) => self.finished.push(waiting),
+                None => self.jobs_running = self.jobs_running.saturating_sub(1),
+            }
+        }
+        if let Some((_, id)) = self.rescan_waiting.take().filter(|&(epoch, _)| epoch == self.epoch) {
+            self.start_rescan(id, ctx);
         }
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
@@ -787,20 +805,22 @@ impl App {
         }
     }
 
-    fn finish_job(&mut self, result: JobResult) {
+    /// Shows what a background job did. Gives the result back if it has to wait: the treemap or
+    /// an export can be reading the tree, which can't change meanwhile. (Changing a copy instead
+    /// would take the window far longer than they need.)
+    fn finish_job(&mut self, result: JobResult) -> Option<JobResult> {
         match result {
             JobResult::Exported { path, result: Ok(()) } => self.info(format!("Exported to {}", path.display())),
             JobResult::Exported { path, result: Err(e) } => self.error(format!("Export to {} failed: {e}", path.display())),
             JobResult::Deleted { path, result: Err(e), .. } => self.error(format!("Could not delete {}: {e}", path.display())),
             JobResult::Deleted { epoch, node, path, result: Ok(()) } => {
                 if let Some(l) = self.loaded.as_mut().filter(|_| epoch == self.epoch) {
-                    let tree = Arc::make_mut(&mut l.tree);
+                    let Some(tree) = Arc::get_mut(&mut l.tree) else {
+                        return Some(JobResult::Deleted { epoch, node, path, result: Ok(()) });
+                    };
                     if tree.is_reachable(node) {
                         let parent = tree.node(node).parent;
                         tree.remove(node);
-                        if let Some(remap) = tree.sort_exts() {
-                            l.view.remap_exts(&remap);
-                        }
                         l.view.validate(tree);
                         if l.view.selected.is_none() {
                             l.view.selected = parent;
@@ -811,6 +831,7 @@ impl App {
                 self.info(format!("Moved {} to the Recycle Bin", path.display()));
             }
         }
+        None
     }
 
     fn node_path(&self, id: NodeId) -> Option<PathBuf> {
@@ -903,10 +924,6 @@ impl App {
                     });
                 }
             }
-            // A delete that is still running may be inside the folder, and an export reads the tree.
-            Action::Rescan(_) if self.jobs_running > 0 => {
-                self.info("Rescanning has to wait until the delete or export that is running has finished");
-            }
             Action::Rescan(id) => self.start_rescan(id, ctx),
             Action::Export(_) if self.compared.is_some() => self.export_diff(ctx),
             Action::Export(format) => self.export(format, ctx),
@@ -981,6 +998,8 @@ impl App {
                 }
             })()
             .map_err(|e| format!("{e:#}"));
+            // A delete may be waiting for the tree: let go of it before saying so.
+            drop(tree);
             let _ = tx.send(JobResult::Exported { path, result });
             ctx2.request_repaint();
         });
@@ -1514,7 +1533,7 @@ impl eframe::App for App {
         for action in actions {
             self.apply(action, &ctx);
         }
-        if self.jobs_running > 0 {
+        if self.jobs_running > 0 || self.rescan_waiting.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

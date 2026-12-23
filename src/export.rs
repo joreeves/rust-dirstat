@@ -22,7 +22,7 @@ fn kind(tree: &Tree, id: NodeId) -> &'static str {
 
 fn extension(tree: &Tree, id: NodeId) -> &str {
     let n = tree.node(id);
-    if n.is_file() { tree.exts().get(n.ext as usize).map_or("", |e| &e.name) } else { "" }
+    if n.is_file() { tree.ext(n.ext).map_or("", |e| &e.name) } else { "" }
 }
 
 fn join(parent: &str, name: &str) -> String {

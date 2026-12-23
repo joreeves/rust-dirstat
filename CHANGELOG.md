@@ -6,6 +6,16 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The window no longer freezes for a moment when a delete finishes, when you rescan a folder, or
+  when you start a new scan after a big one. With 1.7 million files on screen:
+  - Taking a deleted file out of the results took about 0.13 seconds and is now immediate.
+    Emptying a big folder for a rescan takes a third to half of the time it did.
+  - If the treemap was being drawn at that moment, all results were copied first, which took
+    another 0.3 seconds. Now the change waits until the drawing is done.
+  - The old results are freed in the background.
+
 ## [0.6.5] - 2026-12-23
 
 ### Fixed

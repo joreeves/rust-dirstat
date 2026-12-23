@@ -50,7 +50,7 @@ pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> 
     if opts.extensions > 0 {
         writeln!(out, "\nFile types:")?;
         writeln!(out, "{:>11} {:>7} {:>11}  Extension", "Size", "%", "Files")?;
-        for e in tree.exts().iter().filter(|e| e.files > 0).take(opts.extensions) {
+        for (_, e) in tree.exts_by_size().filter(|(_, e)| e.files > 0).take(opts.extensions) {
             writeln!(
                 out,
                 "{:>11} {:>6.1}% {:>11}  {}",

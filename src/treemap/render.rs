@@ -33,11 +33,10 @@ pub struct Paint {
 }
 
 /// Renders `layout` into a `width` x `height` image (row-major), colored by file type. Pixels
-/// not covered by any tile are left `background`. Files of type `highlight` (an extension
-/// index) are lit.
+/// not covered by any tile are left `background`. Files of type `highlight` are lit.
 pub fn render(layout: &Layout, tree: &Tree, width: usize, height: usize, background: Color32, highlight: Option<u32>) -> Vec<Color32> {
     render_with(layout, width, height, background, |item| Paint {
-        color: ext_color(item.color_ext),
+        color: ext_color(tree, item.color_ext),
         lit: highlight == Some(item.color_ext) && tree.node(item.node).is_file(),
     })
 }
@@ -210,7 +209,7 @@ mod tests {
         let txt = lay.items.iter().find(|i| &*t.node(i.node).name == "f24.txt").unwrap().color_ext;
         let bg = Color32::from_rgb(1, 2, 3);
         for highlight in [None, Some(txt)] {
-            let paint = |item: &LayoutItem| Paint { color: ext_color(item.color_ext), lit: highlight == Some(item.color_ext) };
+            let paint = |item: &LayoutItem| Paint { color: ext_color(&t, item.color_ext), lit: highlight == Some(item.color_ext) };
             // One strip is the whole image drawn in one go, tile after tile.
             let whole = render_in_strips(&lay, 97, 61, bg, 61, paint);
             assert!(whole.iter().all(|&c| c != bg), "all pixels should be covered");

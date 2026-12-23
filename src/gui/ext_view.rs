@@ -7,7 +7,7 @@ use super::View;
 use super::actions::Action;
 use super::columns::Columns;
 use crate::colors::ext_color;
-use crate::model::Tree;
+use crate::model::{ExtStat, Tree};
 use crate::util::{format_count, format_size, percent};
 
 /// Narrowest width of the Extension column.
@@ -24,7 +24,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
         }
     });
     let total = tree.node(tree.root()).size;
-    let rows: Vec<usize> = tree.exts().iter().enumerate().filter(|(_, e)| e.files > 0).map(|(i, _)| i).collect();
+    let rows: Vec<(u32, &ExtStat)> = tree.exts_by_size().filter(|(_, e)| e.files > 0).collect();
     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0;
     // Extension takes the leftover width; the number columns keep their widths and clip. Nothing
     // here grows with its content, so the panel can be dragged narrower again after widening it.
@@ -47,13 +47,12 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
         })
         .body(|body| {
             body.rows(row_height, rows.len(), |mut row| {
-                let i = rows[row.index()];
-                let e = &tree.exts()[i];
-                let selected = view.highlight_ext == Some(i as u32);
+                let (ext, e) = rows[row.index()];
+                let selected = view.highlight_ext == Some(ext);
                 row.set_selected(selected);
                 row.col(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                    let [cr, cg, cb] = ext_color(i as u32);
+                    let [cr, cg, cb] = ext_color(tree, ext);
                     ui.painter().rect_filled(r, 3.0, Color32::from_rgb(cr, cg, cb));
                     ui.label(e.display_name());
                 });
@@ -61,7 +60,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
                 row.col(|ui| right(ui, format!("{:.1}", percent(e.bytes, total))));
                 row.col(|ui| right(ui, format_count(e.files)));
                 if row.response().clicked() {
-                    actions.push(Action::HighlightExt(if selected { None } else { Some(i as u32) }));
+                    actions.push(Action::HighlightExt(if selected { None } else { Some(ext) }));
                 }
             });
         });
