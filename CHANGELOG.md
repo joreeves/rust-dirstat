@@ -6,6 +6,15 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Deleting an item or rescanning a folder while a file type is highlighted no longer moves the
+  highlight to another type. That happened when it changed the order of the types by size.
+- A JSON export that runs out of disk space right at the end now reports the error. It used to
+  say the export was done although the end of the file was missing.
+- `rust-dirstat scan` and `rust-dirstat diff` return as soon as they are done, instead of up to
+  0.2 seconds later.
+
 ## [0.6.4] - 2026-12-23
 
 ### Changed

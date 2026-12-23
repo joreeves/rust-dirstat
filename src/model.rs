@@ -504,7 +504,6 @@ impl Tree {
             }
             stack.extend(n.children.iter().copied());
         }
-        self.sort_exts();
     }
 
     /// Re-sorts the extension table by total bytes, as [`Tree::rebuild_ext_stats`] does but
@@ -644,8 +643,11 @@ impl Tree {
         cur
     }
 
-    /// Detaches `id` (and its subtree) from the tree, updating ancestor totals.
-    /// Returns `false` for the root or an already removed node.
+    /// Detaches `id` (and its subtree) from the tree. Returns `false` for the root or an already
+    /// removed node.
+    ///
+    /// The totals of the folders above it and of the file types are brought up to date. The
+    /// file types keep their places, though: call [`Tree::sort_exts`] to order them again.
     pub fn remove(&mut self, id: NodeId) -> bool {
         if id == self.root || self.nodes[id.index()].removed {
             return false;
@@ -664,7 +666,7 @@ impl Tree {
             cur = an.parent;
             self.resort_children_of(a);
         }
-        self.rebuild_ext_stats();
+        self.recount_exts();
         true
     }
 
