@@ -98,6 +98,7 @@ While a scan walks the folders, what it has found so far is already on screen, a
 - **Using it meanwhile:** you can select, expand, zoom and open things. Deleting and rescanning a folder wait until the scan has finished.
 - **Folders not read yet** are shown dimmed, with a size of 0.
 - **Cancel** stops the scan and discards what it found.
+- **One folder or drive again:** right-click it and choose **Rescan this folder**. It is emptied and fills up again while it is read, and everything around it stays on screen. Here **Cancel** puts back what it held before.
 - **MFT scans** show a progress bar instead. The file table lists files in no particular order, so no folder is complete until all of it has been read, which takes seconds.
 
 From a terminal:
@@ -205,9 +206,9 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 
 | Path | What it does |
 |---|---|
-| `src/model.rs` | Arena tree (`Tree`, `NodeId`): bottom-up totals, largest-first order, per-extension stats, growing a folder at a time during a scan, remove/graft for deletes and rescans |
+| `src/model.rs` | Arena tree (`Tree`, `NodeId`): bottom-up totals, largest-first order, per-extension stats, growing a folder at a time during a scan, removing an item after a delete, emptying a folder for a rescan |
 | `src/scan/walk.rs` | Parallel `std::fs` walker (rayon), which reports each folder as soon as it has read it |
-| `src/scan/assemble.rs` | Builds the tree from what a running scan reports, placing several drives side by side. The window uses it to show a scan while it runs |
+| `src/scan/assemble.rs` | Builds the tree from what a running scan reports, placing several drives side by side, or fills one folder of a tree that is read again. The window uses it to show a scan while it runs |
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into the tree. |
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |
 | `src/gui/` | eframe app; the treemap is rendered on a background thread and uploaded as a texture. `columns.rs` sizes the tables' columns and moves the lines between them |
