@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-24
+
 ### Changed
 
 - `rust-dirstat diff` lists file differences of the same size in the order of the results, as
@@ -203,7 +205,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.6...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.7...HEAD
+[0.6.7]: https://github.com/joreeves/rust-dirstat/compare/v0.6.6...v0.6.7
 [0.6.6]: https://github.com/joreeves/rust-dirstat/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/joreeves/rust-dirstat/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/joreeves/rust-dirstat/compare/v0.6.3...v0.6.4
