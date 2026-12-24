@@ -74,6 +74,21 @@ fn node_named(app: &App, name: &str) -> NodeId {
     t.preorder(t.root(), None).map(|(id, _)| id).find(|&id| &*t.node(id).name == name).unwrap()
 }
 
+/// The number of the file type called `name`.
+fn ext_named(app: &App, name: &str) -> u32 {
+    tree(app).exts_by_size().find(|(_, e)| &*e.name == name).unwrap().0
+}
+
+/// The file type that takes up the most space.
+fn largest_ext(app: &App) -> &str {
+    tree(app).exts_by_size().next().map(|(_, e)| &*e.name).unwrap()
+}
+
+/// The highlighted file type.
+fn highlighted_ext(app: &App) -> Option<&str> {
+    view(app).highlight_ext.and_then(|ext| tree(app).ext(ext)).map(|e| &*e.name)
+}
+
 fn click_at(h: &mut Harness<'_, App>, pos: Pos2, button: PointerButton) {
     h.hover_at(pos);
     h.step();
@@ -646,7 +661,7 @@ fn context_menu_copy_path() {
 fn extension_row_toggles_treemap_highlight() {
     let fx = fixture();
     let mut h = start(&fx.root);
-    let bin = tree(h.state()).exts().iter().position(|e| &*e.name == "bin").unwrap() as u32;
+    let bin = ext_named(h.state(), "bin");
     h.get_by_label(".bin").click();
     h.step();
     h.step();
@@ -1094,8 +1109,7 @@ fn the_highlighted_file_type_is_followed_while_a_scan_reorders_them() {
     h.run_steps(3);
     h.get_by_label(".txt").click();
     h.run_steps(2);
-    assert_eq!(view(h.state()).highlight_ext, Some(0));
-    assert_eq!(&*tree(h.state()).exts()[0].name, "txt");
+    assert_eq!((largest_ext(h.state()), highlighted_ext(h.state())), ("txt", Some("txt")));
 
     // More .bin files than .txt now: the two types swap places.
     found_listing(&tx, 1, 1, vec![]);
@@ -1103,18 +1117,16 @@ fn the_highlighted_file_type_is_followed_while_a_scan_reorders_them() {
     finish_scan(&tx, Ok(()));
     wait(&mut h, "the finished scan", scanned);
     let app = h.state();
-    assert_eq!(&*tree(app).exts()[1].name, "txt");
-    assert_eq!(view(app).highlight_ext, Some(1), "still .txt");
-    assert_eq!(app.treemap.shown_highlight(), Some(Some(1)));
+    assert_eq!((largest_ext(app), highlighted_ext(app)), ("bin", Some("txt")));
+    assert_eq!(app.treemap.shown_highlight(), Some(Some(ext_named(app, "txt"))));
 }
 
 #[test]
 fn the_highlighted_file_type_is_followed_when_a_delete_reorders_them() {
     let fx = fixture();
     let mut h = start(&fx.root);
-    let ext = |app: &App, name: &str| tree(app).exts().iter().position(|e| &*e.name == name).unwrap() as u32;
-    let (bin, dat) = (ext(h.state(), "bin"), ext(h.state(), "dat"));
-    assert_eq!((bin, dat), (0, 1), "big.bin is larger than nested.dat");
+    assert_eq!(largest_ext(h.state()), "bin");
+    let dat = ext_named(h.state(), "dat");
     h.get_by_label(".dat").click();
     wait(&mut h, "the highlight", |app| app.treemap.shown_highlight() == Some(Some(dat)));
 
@@ -1123,28 +1135,93 @@ fn the_highlighted_file_type_is_followed_when_a_delete_reorders_them() {
     let path = tree(h.state()).path_of(big).unwrap();
     let epoch = h.state().epoch;
     h.state_mut().finish_job(JobResult::Deleted { epoch, node: big, path, result: Ok(()) });
-    let app = h.state();
-    assert_eq!(&*tree(app).exts()[0].name, "dat", "the largest type comes first again");
-    assert_eq!(view(app).highlight_ext, Some(ext(app, "dat")), "still .dat");
+    assert_eq!((largest_ext(h.state()), highlighted_ext(h.state())), ("dat", Some("dat")));
 }
 
 #[test]
 fn the_highlighted_file_type_is_followed_when_a_rescan_reorders_them() {
     let mut h = idle_harness();
     played_tree(&mut h);
-    let highlighted = |app: &App| view(app).highlight_ext.map(|ext| tree(app).exts()[ext as usize].name.to_string());
-    let largest = |app: &App| tree(app).exts()[0].name.to_string();
     h.get_by_label(".txt").click();
     h.run_steps(2);
-    assert_eq!((largest(h.state()), highlighted(h.state())), ("mkv".into(), Some("txt".into())));
+    assert_eq!((largest_ext(h.state()), highlighted_ext(h.state())), ("mkv", Some("txt")));
 
     // Emptying the folder with the .mkv file makes .txt the largest type; cancelling undoes it.
     let video = node_named(h.state(), "video");
     let (tx, _progress) = played_rescan(&mut h, video);
-    assert_eq!((largest(h.state()), highlighted(h.state())), ("txt".into(), Some("txt".into())));
+    assert_eq!((largest_ext(h.state()), highlighted_ext(h.state())), ("txt", Some("txt")));
     finish_scan(&tx, Err(Cancelled.into()));
     wait(&mut h, "the cancelled rescan", |app| app.scan.is_none());
-    assert_eq!((largest(h.state()), highlighted(h.state())), ("mkv".into(), Some("txt".into())));
+    assert_eq!((largest_ext(h.state()), highlighted_ext(h.state())), ("mkv", Some("txt")));
+}
+
+#[test]
+fn a_change_waits_while_something_else_reads_the_tree() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    let (big, alpha) = (node_named(h.state(), "big.bin"), node_named(h.state(), "alpha_dir"));
+    let path = tree(h.state()).path_of(big).unwrap();
+    let on_screen = |app: &App| Arc::as_ptr(&app.loaded.as_ref().unwrap().tree);
+    let shown = on_screen(h.state());
+
+    // A delete finishes while the tree is being read, as the treemap or an export does.
+    let reader = h.state().loaded.as_ref().unwrap().tree.clone();
+    let epoch = h.state().epoch;
+    h.state_mut().jobs_running = 1;
+    h.state().jobs_tx.send(JobResult::Deleted { epoch, node: big, path, result: Ok(()) }).unwrap();
+    h.run_steps(3);
+    assert!(tree(h.state()).is_reachable(big), "not yet");
+    assert_eq!(h.state().jobs_running, 1, "still at it");
+    drop(reader);
+    h.run_steps(1);
+    assert!(!tree(h.state()).is_reachable(big));
+    assert_eq!(h.state().jobs_running, 0);
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Moved ")));
+    assert_eq!(on_screen(h.state()), shown, "the same tree, not a changed copy");
+
+    // And so does the start of a rescan.
+    wait(&mut h, "the treemap without the file", |app| app.treemap.is_current());
+    let reader = h.state().loaded.as_ref().unwrap().tree.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::Rescan(alpha), &ctx);
+    h.run_steps(3);
+    assert!(h.state().scan.is_none() && !tree(h.state()).node(alpha).is_pending());
+    drop(reader);
+    h.run_steps(1);
+    assert!(h.state().scan.is_some());
+    wait(&mut h, "the rescan", scanned);
+    assert_eq!(tree(h.state()).node(alpha).size, 850_000);
+    assert_eq!(on_screen(h.state()), shown);
+
+    // Cancelling one waits before it puts the folder back.
+    let (tx, progress) = played_rescan(&mut h, alpha);
+    let reader = h.state().loaded.as_ref().unwrap().tree.clone();
+    progress.cancel.store(true, Ordering::Relaxed);
+    finish_scan(&tx, Err(Cancelled.into()));
+    h.run_steps(3);
+    assert!(h.state().scan.is_some() && tree(h.state()).node(alpha).is_pending());
+    drop(reader);
+    wait(&mut h, "the cancelled rescan", |app| app.scan.is_none());
+    assert_eq!(tree(h.state()).node(alpha).size, 850_000);
+    assert_eq!(on_screen(h.state()), shown);
+}
+
+#[test]
+fn a_waiting_rescan_is_forgotten_when_another_tree_is_shown() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    let alpha = node_named(h.state(), "alpha_dir");
+    let reader = h.state().loaded.as_ref().unwrap().tree.clone();
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::Rescan(alpha), &ctx);
+    assert!(h.state().rescan_waiting.is_some());
+    let root = fx.root.clone();
+    h.state_mut().apply(Action::Scan(vec![root]), &ctx);
+    drop(reader);
+    wait(&mut h, "the new scan", scanned);
+    h.run_steps(3);
+    assert!(h.state().rescan_waiting.is_none() && h.state().scan.is_none());
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Scanned ")));
 }
 
 #[test]
@@ -1226,7 +1303,7 @@ fn a_rescanned_folder_grows_back_while_the_rest_stays() {
     assert!(app.scan.is_some() && view(app).scanning);
     assert!(tree(app).node(video).is_pending() && !tree(app).is_reachable(old_film));
     assert_eq!(child_names(app, tree(app).root()), ["notes.txt", "photos", "video"]);
-    assert!(tree(app).exts().iter().all(|e| &*e.name != "mkv" || e.files == 0));
+    assert!(tree(app).exts_by_size().all(|(_, e)| &*e.name != "mkv" || e.files == 0));
     wait(&mut h, "the treemap without the folder's files", |app| app.treemap.is_current());
     assert!(h.state().treemap.tile_center(tree(h.state()), notes).is_some());
 
@@ -1280,7 +1357,7 @@ fn a_cancelled_or_failed_rescan_puts_the_folder_back_as_it_was() {
             && child_names(app, video) == ["film.mkv"]
             && child_names(app, t.root()) == ["video", "notes.txt", "photos"]
             && (t.node(t.root()).size, t.node(t.root()).files, t.node(t.root()).dirs) == (1_250_000, 3, 2)
-            && &*t.exts()[0].name == "mkv"
+            && largest_ext(app) == "mkv"
             && t.preorder(t.root(), None).all(|(id, _)| &*t.node(id).name != "other.bin")
     };
     assert!(as_it_was(h.state()));

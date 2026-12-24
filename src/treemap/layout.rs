@@ -48,7 +48,7 @@ pub struct LayoutItem {
     pub child_count: u32,
     /// Cushion coefficients: [x², y², x, y].
     pub surface: [f32; 4],
-    /// Extension index used to color this tile when it is a leaf.
+    /// File type that colors this tile when it is a leaf.
     pub color_ext: u32,
     pub depth: u16,
 }

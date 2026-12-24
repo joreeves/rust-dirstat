@@ -1,8 +1,8 @@
 //! Extension colors shared by the treemap and the extension list.
 
-use crate::model::NO_EXT;
+use crate::model::Tree;
 
-/// Distinct hues for the extensions with the most bytes (index 0 = largest).
+/// Distinct hues for the file types with the most bytes (the largest type gets the first).
 pub const PALETTE: [[u8; 3]; 12] = [
     [66, 133, 244],  // blue
     [234, 67, 53],   // red
@@ -21,23 +21,28 @@ pub const PALETTE: [[u8; 3]; 12] = [
 /// Color for every extension outside the top [`PALETTE`] entries.
 pub const OTHER: [u8; 3] = [158, 158, 158];
 
-/// Color for an extension index from `Tree::exts()` (which is sorted by bytes).
-pub fn ext_color(ext: u32) -> [u8; 3] {
-    if ext == NO_EXT {
-        return OTHER;
-    }
-    PALETTE.get(ext as usize).copied().unwrap_or(OTHER)
+/// Color for file type `ext` of `tree`, which depends on its place among the types by size.
+pub fn ext_color(tree: &Tree, ext: u32) -> [u8; 3] {
+    tree.ext_rank(ext).and_then(|rank| PALETTE.get(rank)).copied().unwrap_or(OTHER)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{Entry, NO_EXT};
 
     #[test]
-    fn palette_lookup() {
-        assert_eq!(ext_color(0), PALETTE[0]);
-        assert_eq!(ext_color(11), PALETTE[11]);
-        assert_eq!(ext_color(12), OTHER);
-        assert_eq!(ext_color(NO_EXT), OTHER);
+    fn the_largest_types_get_the_palette() {
+        // 13 types, found from the smallest to the largest.
+        let mut t = Tree::new("X:\\");
+        t.add_listing(t.root(), false, (1..=13).map(|i| Entry { name: format!("f.x{i}"), size: i, flags: 0 }));
+        t.settle();
+        t.sort_exts();
+        let exts: Vec<u32> = t.exts_by_size().map(|(ext, _)| ext).collect();
+        assert_eq!(t.ext(exts[0]).map(|e| &*e.name), Some("x13"));
+        assert_eq!(ext_color(&t, exts[0]), PALETTE[0]);
+        assert_eq!(ext_color(&t, exts[11]), PALETTE[11]);
+        assert_eq!(ext_color(&t, exts[12]), OTHER);
+        assert_eq!(ext_color(&t, NO_EXT), OTHER);
     }
 }

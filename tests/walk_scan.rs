@@ -62,7 +62,7 @@ fn walk_counts_sizes_and_skips_junctions() {
     }
 
     // Exts are sorted by bytes: .dat (12345) > .bin (5000) > .txt (107).
-    let names: Vec<_> = tree.exts().iter().filter(|e| e.files > 0).map(|e| e.name.to_string()).collect();
+    let names: Vec<_> = tree.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| e.name.to_string()).collect();
     assert_eq!(names, ["dat", "bin", "txt"]);
     assert_eq!(progress.files.load(std::sync::atomic::Ordering::Relaxed), 4);
 }
@@ -235,7 +235,7 @@ fn events_assemble_into_the_same_tree_as_a_plain_scan() {
     let plain = scan::scan_many(&paths, Method::Walk, &Progress::new()).unwrap();
     assert_eq!(outline(&tree), outline(&plain));
     assert_eq!(tree.info.method, "walk");
-    let ext_names = |t: &Tree| t.exts().iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+    let ext_names = |t: &Tree| t.exts_by_size().map(|(_, e)| e.name.to_string()).collect::<Vec<_>>();
     assert_eq!(ext_names(&tree), ext_names(&plain));
 }
 

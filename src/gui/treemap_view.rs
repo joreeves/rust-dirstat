@@ -74,7 +74,7 @@ impl TreemapView {
         *self = Self { generation: self.generation + 1, ..Default::default() };
     }
 
-    /// The tree changed in place (delete / rescan): re-render, keeping the old image meanwhile.
+    /// The tree changed in place (delete, rescan, a running scan): re-render, keeping the old image meanwhile.
     pub fn invalidate(&mut self) {
         self.generation += 1;
     }
@@ -274,7 +274,7 @@ fn tooltip(ui: &mut egui::Ui, tree: &Tree, zoom: NodeId, layout: &Layout, i: usi
     ui.label(format!("{}  ({:.2}% of view)", format_size(n.size), percent(n.size, zoom_size)));
     if n.is_dir() {
         ui.label(format!("{} files, {} folders", format_count(n.files), format_count(n.dirs)));
-    } else if let Some(e) = tree.exts().get(n.ext as usize) {
+    } else if let Some(e) = tree.ext(n.ext) {
         ui.label(format!("Type: {}", e.display_name()));
     }
 }
@@ -336,6 +336,9 @@ fn spawn_render(
                 }),
             };
             let image = ColorImage::new([w, h], pixels);
+            // The tree can only change while nothing else reads it: let go of it before the
+            // window hears that the image is done.
+            drop(source);
             let _ = tx.send(Rendered { key, outline, layout, image });
             ctx.request_repaint();
         })

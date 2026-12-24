@@ -55,7 +55,7 @@ pub struct Node {
     pub files: u64,
     /// Number of directories in the subtree, excluding this node.
     pub dirs: u64,
-    /// Index into [`Tree::exts`], or [`NO_EXT`].
+    /// The file type, for [`Tree::ext`], or [`NO_EXT`].
     pub ext: u32,
     pub flags: u8,
     /// Set when the node was deleted from the tree (it stays in the arena but is unreachable).
@@ -185,8 +185,13 @@ pub struct Tree {
     nodes: Vec<Node>,
     root: NodeId,
     root_path: PathBuf,
+    /// The file types in the order they were found, which is what [`Node::ext`] counts in.
     exts: Vec<ExtStat>,
     ext_map: HashMap<Box<str>, u32>,
+    /// The file types by size, largest first, as indices into `exts`. And for each one in
+    /// `exts`, its place in that order. [`Tree::sort_exts`] brings both up to date.
+    ext_order: Vec<u32>,
+    ext_rank: Vec<u32>,
     pending: Pending,
     pub info: ScanInfo,
 }
@@ -212,6 +217,8 @@ impl Tree {
             root_path,
             exts: Vec::new(),
             ext_map: HashMap::new(),
+            ext_order: Vec::new(),
+            ext_rank: Vec::new(),
             pending: Pending::default(),
             info: ScanInfo::default(),
         }
@@ -258,9 +265,20 @@ impl Tree {
         self.nodes.len()
     }
 
-    /// Extension statistics, sorted by total bytes (largest first) after [`Tree::finalize`].
-    pub fn exts(&self) -> &[ExtStat] {
-        &self.exts
+    /// The file type that [`Node::ext`] says is number `ext` (`None` for [`NO_EXT`]). A type
+    /// keeps its number for as long as the tree exists, whatever happens to its size.
+    pub fn ext(&self, ext: u32) -> Option<&ExtStat> {
+        self.exts.get(ext as usize)
+    }
+
+    /// All file types with their numbers, the one with the most bytes first.
+    pub fn exts_by_size(&self) -> impl Iterator<Item = (u32, &ExtStat)> {
+        self.ext_order.iter().map(|&ext| (ext, &self.exts[ext as usize]))
+    }
+
+    /// The place of file type `ext` among [`Tree::exts_by_size`] (0 = largest).
+    pub fn ext_rank(&self, ext: u32) -> Option<usize> {
+        self.ext_rank.get(ext as usize).map(|&rank| rank as usize)
     }
 
     /// Appends a child under `parent`. Sizes of ancestors are not updated until
@@ -415,6 +433,8 @@ impl Tree {
         }
         let idx = self.exts.len() as u32;
         self.exts.push(ExtStat { name: ext.clone().into_boxed_str(), bytes: 0, files: 0 });
+        self.ext_rank.push(self.ext_order.len() as u32);
+        self.ext_order.push(idx);
         self.ext_map.insert(ext.into_boxed_str(), idx);
         idx
     }
@@ -469,6 +489,18 @@ impl Tree {
         self.nodes[id.index()].children = children;
     }
 
+    /// Puts `child`, whose size changed, in its place among the children of `parent`. The
+    /// others are in order, so nothing else moves.
+    fn reposition(&mut self, parent: NodeId, child: NodeId) {
+        let mut children = std::mem::take(&mut self.nodes[parent.index()].children);
+        if let Some(at) = children.iter().position(|&c| c == child) {
+            children.remove(at);
+            let to = children.partition_point(|&c| self.child_order(c, child).is_lt());
+            children.insert(to, child);
+        }
+        self.nodes[parent.index()].children = children;
+    }
+
     /// All reachable node ids under `id` (inclusive), parents before children.
     fn preorder_ids(&self, id: NodeId) -> Vec<NodeId> {
         let mut order = Vec::new();
@@ -480,60 +512,52 @@ impl Tree {
         order
     }
 
-    /// Recounts bytes/files per extension over the reachable tree and re-sorts the table so
-    /// index 0 is the extension with the most bytes. Node `ext` indices are remapped.
+    /// Counts the bytes and files of each file type again, over the whole tree, and orders the
+    /// types by size.
     pub fn rebuild_ext_stats(&mut self) {
-        self.recount_exts();
-        self.sort_exts();
-    }
-
-    /// Recounts bytes/files per extension over the reachable tree, leaving the table in the
-    /// order it has.
-    fn recount_exts(&mut self) {
         for e in &mut self.exts {
             e.bytes = 0;
             e.files = 0;
         }
-        let mut stack = vec![self.root];
+        self.count_exts(vec![self.root], |e, size| {
+            e.bytes += size;
+            e.files += 1;
+        });
+        self.sort_exts();
+    }
+
+    /// Calls `count` with the file type and the size of every file in `nodes` and below them.
+    fn count_exts(&mut self, nodes: Vec<NodeId>, count: impl Fn(&mut ExtStat, u64)) {
+        let mut stack = nodes;
         while let Some(id) = stack.pop() {
             let n = &self.nodes[id.index()];
             if n.is_file() && n.ext != NO_EXT {
-                let e = &mut self.exts[n.ext as usize];
-                e.bytes += n.size;
-                e.files += 1;
+                count(&mut self.exts[n.ext as usize], n.size);
             }
-            stack.extend(n.children.iter().copied());
+            stack.extend_from_slice(&n.children);
         }
     }
 
-    /// Re-sorts the extension table by total bytes, as [`Tree::rebuild_ext_stats`] does but
-    /// trusting the totals it has (which [`Tree::add_listing`] keeps up to date). If the order
-    /// changed, returns the new index of each old index, for remapping indices held elsewhere.
-    pub fn sort_exts(&mut self) -> Option<Vec<u32>> {
-        let mut order: Vec<u32> = (0..self.exts.len() as u32).collect();
+    /// Takes the files in `nodes` and below them out of the totals of their file types.
+    fn uncount_exts(&mut self, nodes: Vec<NodeId>) {
+        self.count_exts(nodes, |e, size| {
+            e.bytes -= size;
+            e.files -= 1;
+        });
+    }
+
+    /// Orders the file types by size again. Only [`Tree::add_listing`] leaves that to be done;
+    /// it keeps their totals up to date.
+    pub fn sort_exts(&mut self) {
+        let mut order = std::mem::take(&mut self.ext_order);
         order.sort_by(|&a, &b| {
             let (ea, eb) = (&self.exts[a as usize], &self.exts[b as usize]);
             eb.bytes.cmp(&ea.bytes).then_with(|| eb.files.cmp(&ea.files)).then_with(|| ea.name.cmp(&eb.name))
         });
-        if order.iter().enumerate().all(|(i, &o)| i as u32 == o) {
-            return None;
+        for (rank, &ext) in order.iter().enumerate() {
+            self.ext_rank[ext as usize] = rank as u32;
         }
-        let mut remap = vec![0u32; order.len()];
-        for (new, &old) in order.iter().enumerate() {
-            remap[old as usize] = new as u32;
-        }
-        let old_exts = std::mem::take(&mut self.exts);
-        let mut slots: Vec<Option<ExtStat>> = old_exts.into_iter().map(Some).collect();
-        self.exts = order.iter().map(|&old| slots[old as usize].take().unwrap_or_default()).collect();
-        for n in &mut self.nodes {
-            if n.ext != NO_EXT {
-                n.ext = remap[n.ext as usize];
-            }
-        }
-        for v in self.ext_map.values_mut() {
-            *v = remap[*v as usize];
-        }
-        Some(remap)
+        self.ext_order = order;
     }
 
     /// Ancestors of `id` from the root down to and including `id`.
@@ -626,7 +650,7 @@ impl Tree {
         self.rebuild_ext_stats();
     }
 
-    /// Extension index of the largest file reached by following the largest child downwards;
+    /// The file type of the largest file reached by following the largest child downwards;
     /// used to color directories that are too small to subdivide in the treemap.
     pub fn dominant_ext(&self, id: NodeId) -> u32 {
         let n = &self.nodes[self.dominant_leaf(id).index()];
@@ -643,11 +667,9 @@ impl Tree {
         cur
     }
 
-    /// Detaches `id` (and its subtree) from the tree. Returns `false` for the root or an already
-    /// removed node.
-    ///
-    /// The totals of the folders above it and of the file types are brought up to date. The
-    /// file types keep their places, though: call [`Tree::sort_exts`] to order them again.
+    /// Detaches `id` (and its subtree) from the tree, bringing the totals of the folders above
+    /// it and of the file types up to date. Returns `false` for the root or an already removed
+    /// node.
     pub fn remove(&mut self, id: NodeId) -> bool {
         if id == self.root || self.nodes[id.index()].removed {
             return false;
@@ -657,62 +679,59 @@ impl Tree {
         let (size, files, dirs) = (n.size, n.files, n.dirs + u64::from(n.is_dir()));
         self.nodes[id.index()].removed = true;
         self.nodes[parent.index()].children.retain(|&c| c != id);
-        let mut cur = Some(parent);
-        while let Some(a) = cur {
-            let an = &mut self.nodes[a.index()];
-            an.size -= size;
-            an.files -= files;
-            an.dirs -= dirs;
-            cur = an.parent;
-            self.resort_children_of(a);
-        }
-        self.recount_exts();
+        self.change_totals(parent, [size, files, dirs], [0; 3]);
+        self.uncount_exts(vec![id]);
+        self.sort_exts();
         true
     }
 
     /// Takes everything out of folder `id`, for a scan that is about to read it again: the
     /// folder counts as not read yet ([`flags::PENDING`]) and [`Tree::add_listing`] fills it
-    /// again. What it held stays in the arena but becomes unreachable.
-    ///
-    /// The totals of the folders above it and of the file types are brought up to date. The
-    /// file types keep their places, though: call [`Tree::sort_exts`] to order them again.
+    /// again. What it held stays in the arena but becomes unreachable. The totals of the folders
+    /// above it and of the file types are brought up to date.
     ///
     /// Returns what the folder held, which [`Tree::put_back`] takes to undo this.
     pub fn empty(&mut self, id: NodeId) -> Emptied {
         let n = &mut self.nodes[id.index()];
         let held = Emptied { children: std::mem::take(&mut n.children), size: n.size, files: n.files, dirs: n.dirs, flags: n.flags };
         n.flags = (n.flags & !flags::UNREADABLE) | flags::PENDING;
-        self.set_totals(id, 0, 0, 0);
-        self.recount_exts();
+        self.change_totals(id, [held.size, held.files, held.dirs], [0; 3]);
+        self.uncount_exts(held.children.clone());
+        self.sort_exts();
         held
     }
 
     /// Gives folder `id` back what [`Tree::empty`] took out of it, in place of anything added
-    /// to it since. Totals are brought up to date the way [`Tree::empty`] does it.
+    /// to it since.
     pub fn put_back(&mut self, id: NodeId, held: Emptied) {
         // Nothing may be waiting to be put in order among children that are about to go.
         self.settle();
         let n = &mut self.nodes[id.index()];
-        n.children = held.children;
+        let added = std::mem::replace(&mut n.children, held.children.clone());
         n.flags = held.flags;
-        self.set_totals(id, held.size, held.files, held.dirs);
-        self.recount_exts();
+        let now = [n.size, n.files, n.dirs];
+        self.change_totals(id, now, [held.size, held.files, held.dirs]);
+        self.uncount_exts(added);
+        self.count_exts(held.children, |e, size| {
+            e.bytes += size;
+            e.files += 1;
+        });
+        self.sort_exts();
     }
 
-    /// Sets the totals of folder `id` and carries the change up to the root, keeping every
-    /// folder on the way in its place among its siblings.
-    fn set_totals(&mut self, id: NodeId, size: u64, files: u64, dirs: u64) {
-        let n = &mut self.nodes[id.index()];
-        let (old_size, old_files, old_dirs) = (n.size, n.files, n.dirs);
-        (n.size, n.files, n.dirs) = (size, files, dirs);
-        let mut cur = n.parent;
-        while let Some(a) = cur {
-            let an = &mut self.nodes[a.index()];
-            an.size = an.size - old_size + size;
-            an.files = an.files - old_files + files;
-            an.dirs = an.dirs - old_dirs + dirs;
-            cur = an.parent;
-            self.resort_children_of(a);
+    /// Something in folder `id` went from the totals `old` (size, files, folders) to `new`:
+    /// brings the folder and those above it up to date, and puts each in its new place among
+    /// its siblings.
+    fn change_totals(&mut self, id: NodeId, old: [u64; 3], new: [u64; 3]) {
+        let mut cur = id;
+        loop {
+            let n = &mut self.nodes[cur.index()];
+            n.size = n.size - old[0] + new[0];
+            n.files = n.files - old[1] + new[1];
+            n.dirs = n.dirs - old[2] + new[2];
+            let Some(parent) = n.parent else { break };
+            self.reposition(parent, cur);
+            cur = parent;
         }
     }
 
@@ -803,13 +822,13 @@ mod tests {
     #[test]
     fn ext_stats_sorted_and_case_insensitive() {
         let t = sample();
-        let exts = t.exts();
-        assert_eq!(&*exts[0].name, "txt");
-        assert_eq!((exts[0].bytes, exts[0].files), (110, 2));
-        assert_eq!(&*exts[1].name, "bin");
-        assert_eq!(&*exts[2].name, "");
+        let exts: Vec<_> = t.exts_by_size().map(|(_, e)| (&*e.name, e.bytes, e.files)).collect();
+        assert_eq!(exts[0], ("txt", 110, 2));
+        assert_eq!((exts[1].0, exts[2].0), ("bin", ""));
         let b = t.node(find(&t, "b.TXT"));
-        assert_eq!(b.ext, 0);
+        assert_eq!(t.ext_rank(b.ext), Some(0));
+        assert_eq!(t.ext(b.ext).map(|e| &*e.name), Some("txt"));
+        assert_eq!((t.ext_rank(NO_EXT), t.ext(NO_EXT).is_none()), (None, true));
     }
 
     #[test]
@@ -824,8 +843,7 @@ mod tests {
         assert_eq!((sub.size, sub.files), (5, 1));
         // "a.txt" (10) is now larger than "sub" (5).
         assert_eq!(&*t.node(t.node(t.root()).children[0]).name, "a.txt");
-        assert_eq!(&*t.exts()[0].name, "txt");
-        assert_eq!(t.exts()[0].bytes, 10);
+        assert_eq!(largest_ext(&t), ("txt", 10));
         assert!(!t.is_reachable(b));
         let sub_id = find(&t, "sub");
         let c = find(&t, "c.bin");
@@ -851,9 +869,8 @@ mod tests {
         let root = t.node(t.root());
         assert_eq!((root.size, root.files, root.dirs), (10 + 1, 2, 1));
         assert_eq!(children(&t, t.root()), ["a.txt", "noext", "link", "sub"]);
-        let txt = t.exts().iter().find(|e| &*e.name == "txt").unwrap();
-        assert_eq!((txt.bytes, txt.files), (10, 1));
-        assert!(t.exts().iter().all(|e| &*e.name != "bin" || e.files == 0));
+        assert_eq!(largest_ext(&t), ("txt", 10));
+        assert!(t.exts_by_size().all(|(_, e)| &*e.name != "bin" || e.files == 0));
 
         // It is filled again the way a scan fills any folder.
         let first = t.add_listing(sub, false, [entry("new.dat", 1000, 0), entry("d", 0, flags::DIR)]);
@@ -865,14 +882,45 @@ mod tests {
         let root = t.node(t.root());
         assert_eq!((root.size, root.files, root.dirs), (10 + 1 + 1001, 2 + 2, 2));
         assert_eq!(children(&t, t.root()), ["sub", "a.txt", "noext", "link"]);
-        assert_eq!(&*t.exts()[0].name, "dat");
+        assert_eq!(largest_ext(&t), ("dat", 1000));
         assert!(t.preorder(t.root(), None).all(|(id, _)| &*t.node(id).name != "b.TXT"));
 
         // Or it gets back what it held, and the tree is as it was.
         t.put_back(sub, held);
-        t.sort_exts();
         assert_eq!(outline(&t), before);
         assert!(t.is_reachable(old_child) && !t.is_reachable(d));
+    }
+
+    /// Times the changes the window makes to a tree that is on screen, for a real folder:
+    /// `DIRSTAT_TREE_DIR=C:\Windows cargo test --release --lib tree_edit_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tree_edit_cost() {
+        use crate::scan::{self, Method, Progress};
+        let Some(dir) = std::env::var_os("DIRSTAT_TREE_DIR") else { return };
+        let mut t = scan::scan(Path::new(&dir), Method::Walk, &Progress::default()).unwrap();
+        let root = t.node(t.root());
+        println!("{}: {} files, {} folders", dir.display(), root.files, root.dirs);
+        fn time<T>(what: &str, make: impl FnOnce() -> T) -> T {
+            let start = std::time::Instant::now();
+            let made = make();
+            println!("{what}: {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+            made
+        }
+        let copy = time("copy the tree", || t.clone());
+        time("free the copy", || drop(copy));
+        let folder = root_folder(&t);
+        let largest = crate::cli::largest_files(&t, 1)[0];
+        println!("(the largest folder has {} files)", t.node(folder).files);
+        let held = time("empty the largest folder", || t.empty(folder));
+        time("put its contents back", || t.put_back(folder, held));
+        time("remove the largest file", || t.remove(largest));
+        time("remove the largest folder", || t.remove(folder));
+    }
+
+    /// The largest folder directly inside the root.
+    fn root_folder(t: &Tree) -> NodeId {
+        t.node(t.root()).children.iter().copied().find(|&c| t.node(c).is_dir()).unwrap()
     }
 
     #[test]
@@ -894,14 +942,14 @@ mod tests {
     }
 
     /// Everything a tree shows: each node with its totals and file type, children in order,
-    /// then the file types that have files.
+    /// then the file types that have files, in alphabetical order.
     fn outline(t: &Tree) -> Vec<String> {
         let nodes = t.preorder(t.root(), None).map(|(id, depth)| {
             let n = t.node(id);
-            let ext = t.exts().get(n.ext as usize).map(|e| &*e.name);
+            let ext = t.ext(n.ext).map(|e| &*e.name);
             format!("{depth} {} {} {} {} {:#x} {ext:?}", n.name, n.size, n.files, n.dirs, n.flags)
         });
-        let mut exts: Vec<String> = t.exts().iter().filter(|e| e.files > 0).map(|e| format!("ext {} {} {}", e.name, e.bytes, e.files)).collect();
+        let mut exts: Vec<String> = t.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| format!("ext {} {} {}", e.name, e.bytes, e.files)).collect();
         exts.sort();
         nodes.chain(exts).collect()
     }
@@ -926,7 +974,7 @@ mod tests {
         assert_eq!(t.node(first).files, 1);
         assert_eq!(t.node(NodeId(first.0 + 2)).files, 0, "a link is not a file");
         // File types are counted as files arrive; putting them in order is a separate step.
-        let txt = t.exts().iter().find(|e| &*e.name == "txt").unwrap();
+        let (_, txt) = t.exts_by_size().find(|(_, e)| &*e.name == "txt").unwrap();
         assert_eq!((txt.bytes, txt.files), (110, 2));
     }
 
@@ -1017,24 +1065,62 @@ mod tests {
             let mut expected = t.clone();
             expected.finalize();
             assert_eq!(outline(&t), outline(&expected), "round {round}, at the end");
-            let exts = |t: &Tree| t.exts().iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
-            assert_eq!(exts(&t), exts(&expected), "round {round}: file types in the same order");
+            assert_eq!(ext_names(&t), ext_names(&expected), "round {round}: file types in the same order");
+
+            // Then take things out of it and put them back. Each time, every total and every
+            // order is the same as when it is all worked out from scratch.
+            for step in 0..40 {
+                let id = NodeId(rand(t.arena_len() as u64) as u32);
+                if !t.is_reachable(id) {
+                    continue;
+                }
+                if rand(3) == 0 {
+                    t.remove(id);
+                } else if t.node(id).is_dir() {
+                    let held = t.empty(id);
+                    if rand(2) == 0 {
+                        t.add_listing(id, false, [entry("new.jpg", rand(3000), 0), entry("new.xyz", rand(3000), 0)]);
+                    }
+                    if rand(2) == 0 {
+                        t.put_back(id, held);
+                    }
+                }
+                t.settle();
+                t.sort_exts();
+                let mut expected = t.clone();
+                expected.finalize();
+                assert_eq!(outline(&t), outline(&expected), "round {round}, change {step}");
+                assert_eq!(ext_names(&t), ext_names(&expected), "round {round}, change {step}");
+            }
         }
     }
 
+    fn ext_names(t: &Tree) -> Vec<String> {
+        t.exts_by_size().map(|(_, e)| e.name.to_string()).collect()
+    }
+
+    /// The name and the bytes of the file type that takes up the most space.
+    fn largest_ext(t: &Tree) -> (&str, u64) {
+        t.exts_by_size().map(|(_, e)| (&*e.name, e.bytes)).next().unwrap()
+    }
+
     #[test]
-    fn sorting_file_types_says_where_each_one_went() {
+    fn a_file_type_keeps_its_number_when_the_order_changes() {
         let mut t = Tree::new("root");
         t.add_listing(t.root(), false, [entry("a.txt", 10, 0), entry("b.bin", 5, 0)]);
         t.settle();
-        assert_eq!(t.sort_exts(), None, "already in order");
+        t.sort_exts();
+        let txt = t.node(find(&t, "a.txt")).ext;
+        assert_eq!((ext_names(&t), t.ext_rank(txt)), (vec!["txt".to_string(), "bin".to_string()], Some(0)));
         t.add_listing(t.root(), false, [entry("c.bin", 20, 0), entry("d.log", 30, 0)]);
         t.settle();
-        // txt was 0, bin 1 and log 2; by size it is log (30), bin (25), txt (10).
-        assert_eq!(t.sort_exts(), Some(vec![2, 1, 0]));
-        let names: Vec<_> = t.exts().iter().map(|e| &*e.name).collect();
-        assert_eq!(names, ["log", "bin", "txt"]);
-        assert_eq!(t.node(find(&t, "a.txt")).ext, 2);
+        // A type that has just been found is listed even before the order is brought up to date.
+        assert_eq!(ext_names(&t), ["txt", "bin", "log"]);
+        t.sort_exts();
+        // log (30), bin (25), txt (10)
+        assert_eq!(ext_names(&t), ["log", "bin", "txt"]);
+        assert_eq!(t.node(find(&t, "a.txt")).ext, txt);
+        assert_eq!((t.ext(txt).map(|e| &*e.name), t.ext_rank(txt)), (Some("txt"), Some(2)));
     }
 
     #[test]
@@ -1051,7 +1137,7 @@ mod tests {
         assert!(!t.is_reachable(old_root));
         assert!(!t.is_reachable(find_any(&t, "b.bin")));
         assert_eq!(t.path_of(find(&t, "a.txt")).unwrap(), Path::new("one").join("a.txt"));
-        let with_files: Vec<_> = t.exts().iter().filter(|e| e.files > 0).map(|e| &*e.name).collect();
+        let with_files: Vec<_> = t.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| &*e.name).collect();
         assert_eq!(with_files, ["txt"], "what is no longer in the tree is not counted");
     }
 
