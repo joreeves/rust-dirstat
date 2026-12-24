@@ -75,7 +75,7 @@ fn view(app: &App) -> &View {
 
 fn node_named(app: &App, name: &str) -> NodeId {
     let t = tree(app);
-    t.preorder(t.root(), None).map(|(id, _)| id).find(|&id| &*t.node(id).name == name).unwrap()
+    t.preorder(t.root(), None).map(|(id, _)| id).find(|&id| t.node(id).name() == name).unwrap()
 }
 
 /// The number of the file type called `name`.
@@ -362,7 +362,7 @@ fn clicking_among_many_small_files_selects_a_file_not_their_folder() {
             click_at(&mut h, pos, PointerButton::Primary);
             let selected = view(h.state()).selected.expect("a selection");
             let n = tree(h.state()).node(selected);
-            assert!(n.is_file(), "clicking {pos:?} selected {}", n.name);
+            assert!(n.is_file(), "clicking {pos:?} selected {}", n.name());
         }
     }
 }
@@ -517,7 +517,7 @@ fn multiple_drives_can_be_ticked_and_scanned_together() {
     let mut expected = vec![a.root.clone(), b.root.clone()];
     expected.sort();
     let shown: Vec<PathBuf> = expected.iter().map(|p| scan::normalize_root(p)).collect();
-    assert_eq!(&*root.name, format!("{} + {}", shown[0].display(), shown[1].display()));
+    assert_eq!(root.name(), format!("{} + {}", shown[0].display(), shown[1].display()));
     assert_eq!(app.loaded.as_ref().unwrap().targets, expected);
     // Each drive shows as its own top-level row, and paths below it stay absolute.
     let b_shown = scan::normalize_root(&b.root);
@@ -1000,7 +1000,7 @@ fn finish_scan(tx: &mpsc::Sender<ScanMessage>, result: anyhow::Result<()>) {
 }
 
 fn child_names(app: &App, id: NodeId) -> Vec<String> {
-    tree(app).node(id).children.iter().map(|&c| tree(app).node(c).name.to_string()).collect()
+    tree(app).node(id).children.iter().map(|&c| tree(app).node(c).name().to_string()).collect()
 }
 
 #[test]
@@ -1362,7 +1362,7 @@ fn a_cancelled_or_failed_rescan_puts_the_folder_back_as_it_was() {
             && child_names(app, t.root()) == ["video", "notes.txt", "photos"]
             && (t.node(t.root()).size, t.node(t.root()).files, t.node(t.root()).dirs) == (1_250_000, 3, 2)
             && largest_ext(app) == "mkv"
-            && t.preorder(t.root(), None).all(|(id, _)| &*t.node(id).name != "other.bin")
+            && t.preorder(t.root(), None).all(|(id, _)| t.node(id).name() != "other.bin")
     };
     assert!(as_it_was(h.state()));
 

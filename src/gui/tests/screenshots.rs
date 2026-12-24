@@ -202,7 +202,7 @@ fn load_demo(h: &mut Harness<'_, App>) -> Arc<Tree> {
 
 fn find(tree: &Tree, path: &[&str]) -> NodeId {
     path.iter().fold(tree.root(), |at, name| {
-        *tree.node(at).children.iter().find(|&&c| &*tree.node(c).name == *name).unwrap_or_else(|| panic!("no {name}"))
+        *tree.node(at).children.iter().find(|&&c| tree.node(c).name() == *name).unwrap_or_else(|| panic!("no {name}"))
     })
 }
 
@@ -220,7 +220,7 @@ fn demo_backup(src: &Tree) -> Tree {
     let not_backed_up = ["Games\\Pixel Racer", "Photos\\2025", "Projects\\rust-app\\target", "Videos\\Drone"];
     let mut stack = vec![(src.root(), d.tree.root())];
     while let Some((from, to)) = stack.pop() {
-        for &c in &src.node(from).children {
+        for &c in src.node(from).children {
             let n = src.node(c);
             let path = src.path_of(c).unwrap();
             let rel = path.strip_prefix("D:\\").unwrap();
@@ -228,11 +228,11 @@ fn demo_backup(src: &Tree) -> Tree {
                 continue;
             }
             if n.is_dir() {
-                let id = d.dir(to, &n.name);
+                let id = d.dir(to, n.name());
                 stack.push((c, id));
                 continue;
             }
-            let size = match crate::model::extension_of(&n.name).as_str() {
+            let size = match crate::model::extension_of(n.name()).as_str() {
                 // Disk images and laptop backups have grown since; phone backups have shrunk.
                 "vhdx" => n.size - 9 * GB,
                 "zip" if rel.starts_with("Backups\\Laptop") => n.size - d.rng.size(&(GB..3 * GB)),
@@ -240,7 +240,7 @@ fn demo_backup(src: &Tree) -> Tree {
                 "docx" | "xlsx" if d.rng.next().is_multiple_of(4) => n.size / 2,
                 _ => n.size,
             };
-            d.file(to, &n.name, size);
+            d.file(to, n.name(), size);
         }
     }
     let root = d.tree.root();
@@ -286,7 +286,7 @@ fn play_demo_scan(h: &mut Harness<'_, App>) -> mpsc::Sender<ScanMessage> {
         }
         let first_subdir = next_key;
         let mut entries = Vec::new();
-        for &c in &full.node(id).children {
+        for &c in full.node(id).children {
             let n = full.node(c);
             if n.is_dir() {
                 stack.push((c, next_key));
@@ -294,7 +294,7 @@ fn play_demo_scan(h: &mut Harness<'_, App>) -> mpsc::Sender<ScanMessage> {
             } else {
                 size_so_far += n.size;
             }
-            entries.push(crate::model::Entry { name: n.name.to_string(), size: n.size, flags: n.flags });
+            entries.push(crate::model::Entry { name: n.name().to_string(), size: n.size, flags: n.flags });
         }
         send(scan::Event::Listing(scan::Listing { dir: key, first_subdir, unreadable: false, entries }));
     }
@@ -327,7 +327,7 @@ fn readme_screenshots() {
     let photo = tree
         .preorder(find(&tree, &["Photos", "2023"]), None)
         .map(|(id, _)| id)
-        .filter(|&id| tree.node(id).name.ends_with(".jpg"))
+        .filter(|&id| tree.node(id).name().ends_with(".jpg"))
         .max_by_key(|&id| tree.node(id).size)
         .unwrap();
     let at = tile_center(&h, photo);

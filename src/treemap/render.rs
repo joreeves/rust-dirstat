@@ -190,7 +190,7 @@ mod tests {
         assert_ne!(img[16 * 64 + 5], img[16 * 64 + 60], "different files get different colors");
 
         // Highlighting b.txt's type lightens its tile and edges it in white; a.bin is unchanged.
-        let txt = lay.items.iter().find(|i| &*t.node(i.node).name == "b.txt").unwrap();
+        let txt = lay.items.iter().find(|i| t.node(i.node).name() == "b.txt").unwrap();
         let lit = render(&lay, &t, 64, 32, bg, Some(txt.color_ext));
         let r = txt.rect;
         let (cx, cy) = (((r.x0 + r.x1) / 2.0) as usize, ((r.y0 + r.y1) / 2.0) as usize);
@@ -206,7 +206,7 @@ mod tests {
         let files = |ext: &str, sizes: std::ops::Range<u64>| sizes.map(|s| file(format!("f{s}.{ext}"), s * s)).collect::<Vec<_>>();
         let t = Tree::from_scan("R:\\", dir("R", vec![dir("a", files("bin", 1..40)), dir("b", files("txt", 1..25)), file("c.iso".into(), 900)]));
         let lay = layout(&t, t.root(), 97.0, 61.0);
-        let txt = lay.items.iter().find(|i| &*t.node(i.node).name == "f24.txt").unwrap().color_ext;
+        let txt = lay.items.iter().find(|i| t.node(i.node).name() == "f24.txt").unwrap().color_ext;
         let bg = Color32::from_rgb(1, 2, 3);
         for highlight in [None, Some(txt)] {
             let paint = |item: &LayoutItem| Paint { color: ext_color(&t, item.color_ext), lit: highlight == Some(item.color_ext) };

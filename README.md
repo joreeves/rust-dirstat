@@ -206,7 +206,7 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 
 | Path | What it does |
 |---|---|
-| `src/model.rs` | Arena tree (`Tree`, `NodeId`): bottom-up totals, largest-first order, per-extension stats, growing a folder at a time during a scan, removing an item after a delete, emptying a folder for a rescan |
+| `src/model.rs` | Arena tree (`Tree`, `NodeId`), 24 bytes per item plus its name: bottom-up totals, largest-first order, per-extension stats, growing a folder at a time during a scan, removing an item after a delete, emptying a folder for a rescan |
 | `src/scan/walk.rs` | Parallel `std::fs` walker (rayon), which reports each folder as soon as it has read it |
 | `src/scan/assemble.rs` | Builds the tree from what a running scan reports, placing several drives side by side, or fills one folder of a tree that is read again. The window uses it to show a scan while it runs |
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into the tree. |

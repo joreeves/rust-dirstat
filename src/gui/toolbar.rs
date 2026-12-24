@@ -121,7 +121,7 @@ impl App {
                 if let Some(sel) = l.view.selected.filter(|&s| t.is_reachable(s)) {
                     ui.separator();
                     let n = t.node(sel);
-                    let path = t.path_of(sel).map(|p| p.display().to_string()).unwrap_or_else(|| n.name.to_string());
+                    let path = t.path_of(sel).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
                     ui.label(format!("{}  ({})", path, format_size(n.size)));
                 }
             } else if let Some(c) = &self.compared {

@@ -411,7 +411,7 @@ mod tests {
             .preorder(tree.root(), None)
             .skip(1)
             .map(|(id, _)| {
-                let names: Vec<_> = tree.ancestry(id).iter().skip(1).map(|&a| tree.node(a).name.to_string()).collect();
+                let names: Vec<_> = tree.ancestry(id).iter().skip(1).map(|&a| tree.node(a).name().to_string()).collect();
                 (names.join("/"), tree.node(id).size)
             })
             .collect();

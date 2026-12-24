@@ -14,7 +14,7 @@ fn write(path: &Path, len: usize) {
 }
 
 fn find(tree: &Tree, name: &str) -> Option<dirstat::model::NodeId> {
-    tree.preorder(tree.root(), None).map(|(id, _)| id).find(|&id| &*tree.node(id).name == name)
+    tree.preorder(tree.root(), None).map(|(id, _)| id).find(|&id| tree.node(id).name() == name)
 }
 
 /// Creates a directory junction (no elevation needed). Returns false if `mklink` is unavailable.
@@ -126,7 +126,7 @@ fn rescanning_a_folder_in_place_reflects_changes() {
         t.preorder(t.root(), None)
             .map(|(id, depth)| {
                 let n = t.node(id);
-                format!("{depth} {} {} {} {} {:#x}", n.name, n.size, n.files, n.dirs, n.flags)
+                format!("{depth} {} {} {} {} {:#x}", n.name(), n.size, n.files, n.dirs, n.flags)
             })
             .collect()
     };
@@ -192,7 +192,7 @@ fn outline(tree: &Tree) -> Vec<String> {
     tree.preorder(tree.root(), None)
         .map(|(id, depth)| {
             let n = tree.node(id);
-            format!("{depth} {} {} {} {}", n.name, n.size, n.files, n.dirs)
+            format!("{depth} {} {} {} {}", n.name(), n.size, n.files, n.dirs)
         })
         .collect()
 }

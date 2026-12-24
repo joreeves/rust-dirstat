@@ -65,7 +65,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                     } else {
                         ui.add_space(18.0);
                     }
-                    let mut text = RichText::new(format!("{} {}", icon(n), n.name));
+                    let mut text = RichText::new(format!("{} {}", icon(n), n.name()));
                     if n.is_synthetic() {
                         text = text.italics();
                     }
@@ -136,7 +136,7 @@ pub(super) fn node_table<'a>(ui: &'a mut egui::Ui, id: &'static str, columns: &C
 }
 
 /// The icon shown before a node's name.
-pub(super) fn icon(n: &Node) -> &'static str {
+pub(super) fn icon(n: Node) -> &'static str {
     if n.is_synthetic() {
         "🗄"
     } else if n.is_link() {
