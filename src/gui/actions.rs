@@ -6,6 +6,7 @@ use eframe::egui::{self, Button};
 
 use crate::diff::Side;
 use crate::model::{NodeId, Tree};
+use crate::platform::{FILE_MANAGER, TRASH};
 use crate::scan::Method;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,7 @@ pub enum Action {
     Compare(PathBuf, PathBuf),
     /// List items that are the same on both sides in the comparison table too.
     ShowIdentical(bool),
-    /// Reveal an item of a comparison in Explorer, on one side.
+    /// Reveal an item of a comparison in the file manager, on one side.
     RevealIn(NodeId, Side),
     /// Copy the path of an item of a comparison, on one side.
     CopyPathIn(NodeId, Side),
@@ -71,7 +72,7 @@ pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, 
         }
     };
     item(ui, has_path, "Open", Action::Open(id));
-    item(ui, has_path, "Reveal in Explorer", Action::Reveal(id));
+    item(ui, has_path, &format!("Reveal in {FILE_MANAGER}"), Action::Reveal(id));
     item(ui, has_path, "Copy path", Action::CopyPath(id));
     ui.separator();
     item(ui, true, "Select in tree", Action::Select { id, reveal: true });
@@ -80,5 +81,5 @@ pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, 
         item(ui, has_path && !scanning, "Rescan this folder", Action::Rescan(id));
     }
     ui.separator();
-    item(ui, deletable, "Move to Recycle Bin…", Action::AskDelete(id));
+    item(ui, deletable, &format!("Move to {TRASH}…"), Action::AskDelete(id));
 }

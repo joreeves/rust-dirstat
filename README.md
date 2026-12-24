@@ -2,7 +2,7 @@
 
 # rust-dirstat
 
-A WinDirStat-style disk usage analyzer for Windows, written in Rust. It scans drives or folders and shows where the space goes in three views:
+A WinDirStat-style disk usage analyzer for Windows and Linux, written in Rust. It scans drives or folders and shows where the space goes in three views:
 - a directory tree;
 - a breakdown by file type;
 - a cushion-shaded treemap, where every file is a tile sized by its bytes and colored by its type.
@@ -11,13 +11,13 @@ A WinDirStat-style disk usage analyzer for Windows, written in Rust. It scans dr
 
 ## Features
 
-- **Fast NTFS scans.** Run as administrator, rust-dirstat reads the drive's Master File Table directly instead of walking folders, so even millions of files take seconds. Without admin rights it uses a parallel folder walk, and the status bar says why.
+- **Fast NTFS scans** (Windows). Run as administrator, rust-dirstat reads the drive's Master File Table directly instead of walking folders, so even millions of files take seconds. Without admin rights it uses a parallel folder walk, and the status bar says why.
 - **Results while it scans.** The tree, the file types and the treemap fill in as a scan runs, so you can start looking around right away.
 - **Several drives at once.** Select drives and scan them together into one combined view.
 - **Compare two drives or folders**, such as a disk and its backup. You see what is only on one side and what differs in size.
 - **Linked views.** Clicking a tile selects it in the tree, and the reverse. Double-click a tile to zoom into it. Click a file type to highlight its tiles.
 - **Adjustable columns.** Drag the line between two columns to move it. Double-click a line to get the default widths back.
-- **File actions** (right-click): Open, Reveal in Explorer, Copy path, Rescan folder, Move to Recycle Bin.
+- **File actions** (right-click): Open, Reveal in Explorer (or your file manager), Copy path, Rescan folder, Move to Recycle Bin (or Trash).
 - **Export** to CSV or JSON, from the window or the command line.
 - **Command-line mode** for scripts: a text report of the largest folders, files and file types.
 
@@ -33,7 +33,7 @@ Click **↔ Compare…** and choose a left and a right location: a drive, a fold
 
 ![A drive compared with its backup: differences in the tree, totals per kind, and a treemap of the bytes that differ](docs/screenshots/compare.png)
 
-- **Matching:** items are matched by path, ignoring case as Windows does.
+- **Matching:** items are matched by path. On Windows, upper and lower case make no difference; on Linux they do, as `A.txt` and `a.txt` are two files there.
 - **What counts as different:**
   - Files are compared **by size**, so two files of the same size count as the same. Their contents aren't read.
   - A file and a folder with the same name count as two different items.
@@ -59,7 +59,11 @@ Click **↔ Compare…** and choose a left and a right location: a drive, a fold
 
 ## Download
 
-From the [Releases](https://github.com/joreeves/rust-dirstat/releases) page, download either of these:
+Everything is on the [Releases](https://github.com/joreeves/rust-dirstat/releases) page. `SHA256SUMS.txt` there has the checksums.
+
+### Windows
+
+Download either of these:
 - **Installer (recommended):** `rust-dirstat-vX.Y.Z-windows-x64-setup.exe`.
   - Installs for your user account only, with no admin prompt. Admins can choose to install for all users.
   - Adds a Start menu entry and can add `rust-dirstat` to your PATH for terminal use.
@@ -68,28 +72,42 @@ From the [Releases](https://github.com/joreeves/rust-dirstat/releases) page, dow
   - Silent install: `setup.exe /VERYSILENT /TASKS="addtopath"`.
 - **Portable zip:** `rust-dirstat-vX.Y.Z-windows-x64.zip`. Unzip it and run `rust-dirstat.exe`.
 
-`SHA256SUMS.txt` has checksums for both. The files aren't code-signed, so Windows SmartScreen may warn the first time you run them.
+The files aren't code-signed, so Windows SmartScreen may warn the first time you run them.
+
+### Linux
+
+Download `rust-dirstat-vX.Y.Z-linux-x64.tar.gz`, unpack it and run the program in it:
+
+```sh
+tar -xzf rust-dirstat-vX.Y.Z-linux-x64.tar.gz
+./rust-dirstat-vX.Y.Z-linux-x64/rust-dirstat
+```
+
+- **To run it from anywhere,** copy the `rust-dirstat` file to a folder on your PATH, such as `~/.local/bin`.
+- **Systems:** 64-bit x86 with glibc 2.35 or newer, such as Ubuntu 22.04, Debian 12 or Fedora 36, and anything later. The window needs an X11 or Wayland desktop; the command line works without one.
+- **File dialogs** come from your desktop, through its portal (`xdg-desktop-portal`), or from `zenity` if there is none.
 
 ### Updates
 
 When the window opens, rust-dirstat checks for a newer release in the background. If it finds one, the status bar says so:
 - **Installed with setup.exe:** click **⬆ Update to vX.Y.Z**. The app downloads the new installer and closes. The installer then upgrades in place, keeping your options (such as the PATH entry), and opens the app again. **What's new** opens the release notes.
-- **Portable copy (from the zip):** **⬆ Update available: vX.Y.Z** opens the release page, where you download the new version.
+- **Portable copy (from the zip), or on Linux:** **⬆ Update available: vX.Y.Z** opens the release page, where you download the new version.
 
 Also:
 - **What the check sends:** one request to `api.github.com`, carrying only the app's name and version. Nothing is downloaded until you click **Update**.
 - **When offline:** the check fails silently.
-- **From a terminal:** `rust-dirstat check-update` checks; `rust-dirstat update` downloads and runs the installer.
+- **From a terminal:** `rust-dirstat check-update` checks; `rust-dirstat update` downloads and runs the installer (Windows).
 - **If an update goes wrong:** the installer logs each step to `%TEMP%\rust-dirstat-update\setup.log`.
 - **To turn the check off:** set the environment variable `DIRSTAT_NO_UPDATE_CHECK=1`.
 
 ## Usage
 
-Run `rust-dirstat.exe` to open the window.
+Run `rust-dirstat.exe` (`rust-dirstat` on Linux) to open the window.
 - **Scan:** select one or more drives (or use **Open folder…**), then click **Scan selected drives**. **Scan all local drives** scans every drive in one go.
 - **Combined view:** several drives appear side by side under one root (`C:\ + D:\`). A drive that can't be scanned is skipped, and the status bar says why.
 - **Rescan** scans the same drives or folder again.
-- **Fast scan:** click **Restart as administrator** to use the MFT scan.
+- **Fast scan** (Windows)**:** click **Restart as administrator** to use the MFT scan.
+- **Drives on Linux** are the mounted local disks: `/`, and for example `/home` or a USB stick if they are separate. For a network share, use **Open folder…**.
 
 While a scan walks the folders, what it has found so far is already on screen, and the tree, the file types and the treemap keep growing until it is done:
 
@@ -120,7 +138,9 @@ rust-dirstat update                      # install it (copies installed with set
 rust-dirstat --version
 ```
 
-`--method auto|mft|walk`:
+On Linux the commands are the same, with paths such as `/home/me/projects`.
+
+`--method auto|mft|walk` (there is only the walk on Linux):
 - `auto` (the default) uses the MFT when it can and otherwise falls back to the walk, saying why (for example `MFT unavailable: not elevated`).
 - `mft` fails instead of falling back.
 - `walk` always walks folders.
@@ -130,13 +150,14 @@ Keys in the tree:
 - **→/←** expand or collapse a folder. **←** on a file selects its parent.
 - **Home/End** jump to the first or last row.
 - **Enter** opens a file or expands a folder.
-- **Delete** asks before moving the item to the Recycle Bin.
+- **Delete** asks before moving the item to the Recycle Bin (Trash on Linux).
 
 ## How sizes are counted
 
 - **Logical size.** Sizes are each file's logical size (what Explorer calls *Size*, not *Size on disk*), the same as WinDirStat's size column.
 - **Hard links** count once per link, so the MFT and walk scans give the same totals.
-- **Symlinks, junctions and mount points** are listed as zero-size entries and never followed.
+- **Symlinks, junctions and mount points** are listed as zero-size entries and never followed. So on Linux, a scan of `/` covers that one filesystem: not `/proc` or `/sys`, other disks or network shares. To see those, scan them too, or on their own. rust-dirstat refuses to delete a folder that something is mounted in.
+- **Names that aren't valid Unicode** (possible on Linux) are shown with `�` in place of the bad characters. Their sizes count, but they can't be opened or deleted from rust-dirstat.
 - **MFT whole-drive scans:**
   - NTFS metadata files (`$MFT`, `$LogFile`, `$Extend\…`) appear under `<NTFS metadata>`.
   - Files whose parent folder is missing or stale appear under `<Orphaned>`.
@@ -146,10 +167,10 @@ Keys in the tree:
 
 ```powershell
 cargo build --release
-# binary: target\release\rust-dirstat.exe
+# binary: target\release\rust-dirstat.exe (target/release/rust-dirstat on Linux)
 ```
 
-Requires Rust 1.88+ (edition 2024). rust-dirstat is developed on Windows. The walker, treemap, CLI and GUI also build on other platforms, but the MFT scanner and Explorer integration are Windows-only.
+Requires Rust 1.88+ (edition 2024), and on Linux a C compiler such as gcc. Windows and Linux are built and tested for every change. The MFT scanner is Windows-only.
 
 ## Tests
 
@@ -183,10 +204,11 @@ cargo test --lib readme_screenshots -- --ignored   # writes docs/screenshots/*.p
 - **Version numbers** follow [Semantic Versioning](https://semver.org/). The version in `Cargo.toml` is the single source: `rust-dirstat --version` and the window title both show it.
 - **Changelog:** each pull request adds its user-visible changes under **Unreleased** in [CHANGELOG.md](CHANGELOG.md). A release turns those notes into its own section.
 - **Builds:** the [Build and release](.github/workflows/release.yml) workflow runs on every pull request and every push to `main`:
-  - runs clippy, the tests and a release build;
+  - runs clippy, the tests and a release build, on Windows and on Linux (in an Ubuntu 22.04 container, so that the program also runs on older systems);
+  - builds the tar.gz for Linux, unpacks it and checks that the program scans and opens its window;
   - builds the zip and the installer (from [installer/rust-dirstat.iss](installer/rust-dirstat.iss), using a pinned Inno Setup 6);
-  - on the runner, installs the latest published release, upgrades it to this build, reinstalls and uninstalls, checking each step;
-  - attaches everything to the run as an artifact.
+  - on the Windows runner, installs the latest published release, upgrades it to this build, reinstalls and uninstalls, checking each step;
+  - attaches the packages to the run as artifacts.
 
 **Releases are automatic.** Merging a pull request that changes the app publishes a new release; there's nothing to run by hand. The run on `main`:
 
@@ -196,7 +218,7 @@ cargo test --lib readme_screenshots -- --ignored   # writes docs/screenshots/*.p
    - or the version in `Cargo.toml`, if a pull request set it higher by hand (for example 1.0.0);
 2. builds and checks that version as above;
 3. commits it to `main` as **Release vX.Y.Z** (`Cargo.toml`, `Cargo.lock`, and the notes moved under a dated heading in the changelog), and tags that commit;
-4. publishes the GitHub release with the installer, the zip, `SHA256SUMS.txt` and the changelog notes.
+4. publishes the GitHub release with the installer, the zip, the tar.gz, `SHA256SUMS.txt` and the changelog notes.
 
 Merges that only touch docs, the workflow or scripts are built but not released. A pull request's run summary says what merging it would release. Installed copies see new releases through the update check.
 
@@ -212,13 +234,14 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into the tree. |
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |
 | `src/gui/` | eframe app. `mod.rs` holds its state and puts each frame together |
-| `src/gui/scan_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs` | What runs in the background: scans, comparisons, deletes and exports, and updating the app |
+| `src/gui/scan_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, comparisons, deletes and exports, updating the app, and file dialogs |
 | `src/gui/toolbar.rs`, `screens.rs` | The toolbar and status bar; the welcome and progress screens |
 | `src/gui/tree_view.rs`, `ext_view.rs`, `diff_view.rs`, `columns.rs` | The tables: the tree, the file types and a comparison. `columns.rs` sizes their columns and moves the lines between them |
 | `src/gui/treemap_view.rs` | The treemap panel, which is rendered on a background thread and uploaded as a texture |
 | `src/diff.rs` | Comparing two scans: matches the trees by path into one tree sized by the bytes that differ, with per-item left/right sizes and status |
 | `src/export.rs`, `src/cli.rs` | CSV/JSON writers and the text reports |
 | `src/update.rs` | Update check against the latest GitHub release; downloads and starts its installer |
+| `src/platform.rs`, `src/platform/linux.rs` | What differs between Windows and Linux: drives and mount points, admin rights, opening files, and the names for things |
 | `installer/rust-dirstat.iss` | Inno Setup script for the installer |
 | `assets/` | App icon: `icon.svg` (with `icon-small.svg` for 16–24 px) is the source; `rust-dirstat.ico` and `icon-256.png` are generated from it by `cargo run --example make_icon` |
 | `build.rs` | Embeds the icon and version details in `rust-dirstat.exe` |

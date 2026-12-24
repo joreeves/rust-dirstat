@@ -33,6 +33,10 @@ use crate::model::Tree;
 /// Bytes read and parsed per work item. A multiple of every valid cluster and record size.
 const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Whether this system can scan an MFT at all. (Whether it can for a given drive, and with the
+/// rights this process has, only shows when [`scan`] tries.)
+pub const SUPPORTED: bool = cfg!(windows);
+
 /// Scans `target` (a drive root or any folder on a local NTFS volume) via the MFT.
 #[cfg(windows)]
 pub fn scan(target: &Path, progress: &Progress) -> Result<Tree, MftError> {

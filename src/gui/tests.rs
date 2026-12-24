@@ -9,8 +9,12 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
+use super::actions::ExportFormat;
 use super::scan_job::ScanMessage;
+use super::screens::drive_label;
 use super::*;
+use crate::diff::Side;
+use crate::platform::{FILE_MANAGER, IGNORES_CASE, TRASH};
 use crate::scan::{self, Cancelled, Progress};
 use crate::util::{format_count, format_size};
 
@@ -191,11 +195,11 @@ fn welcome_screen_offers_drives_and_folder_picker() {
     h.get_by_label_contains("Select one or more drives");
     assert_eq!(h.query_all_by_label("📂 Open folder…").count(), 2, "toolbar + welcome button");
     for d in &h.state().drives {
-        h.get_by_label(&d.root.display().to_string());
+        h.get_by_label(&drive_label(&d.root));
     }
     // Clicking a drive only selects it; the Scan button starts the scan (cancelled right away).
     if let Some(d) = h.state().drives.first().cloned() {
-        h.get_by_label(&d.root.display().to_string()).click();
+        h.get_by_label(&drive_label(&d.root)).click();
         h.run_steps(2);
         assert!(h.state().scan.is_none(), "selecting a drive must not scan");
         assert!(h.state().selected_drives.contains(&d.root));
@@ -491,10 +495,10 @@ fn multiple_drives_can_be_ticked_and_scanned_together() {
     assert!(h.state().scan.is_none());
 
     // The drive button and the checkbox both select a drive, and neither starts a scan.
-    h.get_by_label(&a.root.display().to_string()).click();
+    h.get_by_label(&drive_label(&a.root)).click();
     h.run_steps(2);
     assert_eq!(h.state().selected_drives.len(), 1);
-    h.get_by_label(&a.root.display().to_string()).click();
+    h.get_by_label(&drive_label(&a.root)).click();
     h.run_steps(2);
     assert!(h.state().selected_drives.is_empty(), "clicking again deselects");
     for checkbox in h.get_all_by_role(egui::accesskit::Role::CheckBox) {
@@ -658,7 +662,56 @@ fn context_menu_copy_path() {
     let msg = h.state().message.as_ref().map(|m| m.text.clone()).unwrap_or_default();
     assert!(msg.starts_with("Copied") && msg.ends_with("small.txt"), "{msg}");
     // The menu also offers deletion and closes after a choice.
-    assert!(h.query_by_label("Move to Recycle Bin…").is_none());
+    assert!(h.query_by_label(&format!("Move to {TRASH}…")).is_none());
+}
+
+/// A file dialog that is still open, as it is outside Windows while the window goes on.
+fn open_file_dialog(h: &mut Harness<'_, App>, purpose: Purpose) -> mpsc::Sender<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    h.state_mut().dialog = Some(OpenDialog { purpose, rx });
+    h.run_steps(2);
+    tx
+}
+
+#[test]
+fn the_window_waits_for_an_open_file_dialog() {
+    let fx = fixture();
+    let mut h = idle_harness();
+    assert!(!is_disabled(h.get_by_label("↔ Compare…")));
+
+    // Canceled: the window can be used again, and nothing has happened.
+    let tx = open_file_dialog(&mut h, Purpose::Scan);
+    assert!(is_disabled(h.get_by_label("↔ Compare…")));
+    tx.send(None).unwrap();
+    h.run_steps(2);
+    assert!(h.state().dialog.is_none() && h.state().scan.is_none() && h.state().loaded.is_none());
+    assert!(!is_disabled(h.get_by_label("↔ Compare…")));
+
+    // A folder for one side of the Compare dialog.
+    h.get_by_label("↔ Compare…").click();
+    h.run_steps(4);
+    let tx = open_file_dialog(&mut h, Purpose::Compare(Side::Right));
+    assert!(is_disabled(h.get_by_label("Cancel")));
+    tx.send(Some(fx.root.clone())).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().compare_dialog.as_ref().unwrap().right, fx.root.display().to_string());
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+
+    // A folder to scan, then a file to export that to.
+    let tx = open_file_dialog(&mut h, Purpose::Scan);
+    tx.send(Some(fx.root.clone())).unwrap();
+    wait(&mut h, "the scan of the chosen folder", scanned);
+    let file = fx.root.join("export.csv");
+    let tx = open_file_dialog(&mut h, Purpose::Export(ExportFormat::Csv));
+    tx.send(Some(file.clone())).unwrap();
+    wait(&mut h, "the export", |app| app.dialog.is_none() && app.jobs_running == 0);
+    assert!(fs::read_to_string(file).unwrap().contains("nested.dat"));
+
+    // A dialog that ends without an answer doesn't lock the window for good.
+    drop(open_file_dialog(&mut h, Purpose::Scan));
+    h.run_steps(2);
+    assert!(h.state().dialog.is_none());
 }
 
 #[test]
@@ -688,12 +741,37 @@ fn delete_key_opens_confirmation_and_cancel_keeps_file() {
     h.step();
     h.step();
     assert!(h.state().confirm_delete.is_some());
-    h.get_by_label("Move to Recycle Bin?");
+    h.get_by_label(&format!("Move to {TRASH}?"));
     h.get_by_label("Cancel").click();
     h.step();
     h.step();
     assert!(h.state().confirm_delete.is_none());
     assert!(fx.root.join("small.txt").exists());
+}
+
+/// Moving a mounted disk to the trash would copy everything on it and then erase it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_with_a_mount_in_it_cannot_be_deleted() {
+    use crate::model::flags;
+    let mut h = idle_harness();
+    let mut t = Tree::new("/");
+    // `/dev/pts` is mounted on every system. (Never apply `Action::Delete` here.)
+    let dev = t.add_child(t.root(), "dev", 0, flags::DIR);
+    let pts = t.add_child(dev, "pts", 0, flags::LINK);
+    let null = t.add_child(dev, "null", 1, 0);
+    t.finalize();
+    h.state_mut().set_tree(t, vec![PathBuf::from("/")]);
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    for id in [pts, dev] {
+        h.state_mut().apply(Action::AskDelete(id), &ctx);
+        assert!(h.state().confirm_delete.is_none());
+        assert!(h.state_mut().message.take().is_some_and(|m| m.error && m.text.contains("is mounted there")));
+        assert!(h.state().has_mounts(id));
+    }
+    h.state_mut().apply(Action::AskDelete(null), &ctx);
+    assert_eq!(h.state().confirm_delete, Some(null));
 }
 
 #[test]
@@ -843,7 +921,7 @@ fn compare_two_folders_from_the_dialog() {
     // The right-click menu works per side: extra.iso is only on the right.
     h.get_by_label("📄 extra.iso").click_secondary();
     h.run_steps(2);
-    assert!(is_disabled(h.get_by_label("Reveal left in Explorer")));
+    assert!(is_disabled(h.get_by_label(&format!("Reveal left in {FILE_MANAGER}"))));
     h.get_by_label("Copy right path").click();
     h.run_steps(2);
     let msg = h.state().message.as_ref().map(|m| m.text.clone()).unwrap_or_default();
@@ -884,7 +962,8 @@ fn compare_dialog_checks_the_locations() {
     let same = a.root.join("alpha_dir").display().to_string();
     let dialog = h.state_mut().compare_dialog.as_mut().unwrap();
     dialog.left = same.clone();
-    dialog.right = format!("{}\\", same.to_uppercase());
+    // The same folder, written differently.
+    dialog.right = format!("{}{}", if IGNORES_CASE { same.to_uppercase() } else { same.clone() }, std::path::MAIN_SEPARATOR);
     h.run_steps(2);
     h.get_by_label("Choose two different locations.");
     h.get_by_label("Compare").click();
@@ -1048,7 +1127,7 @@ fn a_scan_shows_its_tree_while_it_runs() {
     h.get_by_label("📁 video").click_secondary();
     h.run_steps(2);
     assert!(!is_disabled(h.get_by_label("Copy path")));
-    assert!(is_disabled(h.get_by_label("Move to Recycle Bin…")));
+    assert!(is_disabled(h.get_by_label(&format!("Move to {TRASH}…"))));
     assert!(is_disabled(h.get_by_label("Rescan this folder")));
     h.get_by_label("Select in tree").click();
     h.run_steps(2);
@@ -1073,7 +1152,7 @@ fn a_scan_shows_its_tree_while_it_runs() {
     h.get_by_label_contains("4 files  •  2 folders  •  walk in 1.5 s");
     h.get_by_label("📁 video").click_secondary();
     h.run_steps(2);
-    assert!(!is_disabled(h.get_by_label("Move to Recycle Bin…")));
+    assert!(!is_disabled(h.get_by_label(&format!("Move to {TRASH}…"))));
 }
 
 #[test]
@@ -1274,6 +1353,11 @@ fn played_tree(h: &mut Harness<'_, App>) {
     wait(h, "the finished scan", scanned);
 }
 
+/// The folder `video` in it.
+fn video_path() -> String {
+    Path::new("X:\\data").join("video").display().to_string()
+}
+
 /// Starts reading folder `id` of the tree on screen again, with findings the test sends by hand.
 fn played_rescan(h: &mut Harness<'_, App>, id: NodeId) -> (mpsc::Sender<ScanMessage>, Arc<Progress>) {
     let (tx, rx) = mpsc::channel();
@@ -1297,7 +1381,7 @@ fn a_rescanned_folder_grows_back_while_the_rest_stays() {
     // progress of the scan above it.
     let (tx, _progress) = played_rescan(&mut h, video);
     h.run_steps(2);
-    h.get_by_label("Scanning X:\\data\\video");
+    h.get_by_label(&format!("Scanning {}", video_path()));
     h.get_by_label("Cancel");
     h.get_by_label("File types");
     h.get_by_label("📄 notes.txt");
@@ -1312,7 +1396,7 @@ fn a_rescanned_folder_grows_back_while_the_rest_stays() {
     assert!(h.state().treemap.tile_center(tree(h.state()), notes).is_some());
 
     // What the scan finds in it shows up as it arrives: in the tree, the file types and the treemap.
-    found_root(&tx, "X:\\data\\video");
+    found_root(&tx, &video_path());
     found_listing(&tx, 0, 1, vec![file_entry("film.mkv", 900_000), dir_entry("clips")]);
     wait(&mut h, "the folder's first files", |app| tree(app).node(video).size == 900_000);
     let app = h.state();
@@ -1328,7 +1412,7 @@ fn a_rescanned_folder_grows_back_while_the_rest_stays() {
     // Until it has finished, nothing can be deleted or rescanned.
     h.get_by_label("📁 photos").click_secondary();
     h.run_steps(2);
-    assert!(is_disabled(h.get_by_label("Move to Recycle Bin…")));
+    assert!(is_disabled(h.get_by_label(&format!("Move to {TRASH}…"))));
     assert!(is_disabled(h.get_by_label("Rescan this folder")));
     h.key_press(Key::Escape);
     h.run_steps(2);
@@ -1342,8 +1426,8 @@ fn a_rescanned_folder_grows_back_while_the_rest_stays() {
     assert!(!view(app).scanning && app.epoch == epoch);
     assert_eq!(tree(app).node(video).size, 1_300_000);
     assert_eq!(tree(app).node(tree(app).root()).size, 1_650_000);
-    assert_eq!(tree(app).path_of(node_named(app, "new.mp4")).unwrap(), PathBuf::from("X:\\data\\video\\clips\\new.mp4"));
-    assert!(app.message.as_ref().is_some_and(|m| m.text == "Rescanned X:\\data\\video" && !m.error));
+    assert_eq!(tree(app).path_of(node_named(app, "new.mp4")).unwrap(), Path::new("X:\\data").join("video/clips/new.mp4"));
+    assert!(app.message.as_ref().is_some_and(|m| m.text == format!("Rescanned {}", video_path()) && !m.error));
     h.get_by_label_contains(&format!("{}  •  4 files  •  3 folders  •  walk in 1.5 s", format_size(1_650_000)));
 }
 
@@ -1367,7 +1451,7 @@ fn a_cancelled_or_failed_rescan_puts_the_folder_back_as_it_was() {
     assert!(as_it_was(h.state()));
 
     let (tx, progress) = played_rescan(&mut h, video);
-    found_root(&tx, "X:\\data\\video");
+    found_root(&tx, &video_path());
     found_listing(&tx, 0, 1, vec![file_entry("other.bin", 5)]);
     wait(&mut h, "what the rescan found", |app| tree(app).node(video).size == 5);
     h.get_by_label("Cancel").click();
@@ -1381,7 +1465,7 @@ fn a_cancelled_or_failed_rescan_puts_the_folder_back_as_it_was() {
     h.get_by_label(".mkv");
 
     let (tx, _progress) = played_rescan(&mut h, video);
-    found_root(&tx, "X:\\data\\video");
+    found_root(&tx, &video_path());
     found_listing(&tx, 0, 1, vec![file_entry("other.bin", 5)]);
     wait(&mut h, "what the rescan found", |app| tree(app).node(video).size == 5);
     drop(tx);
@@ -1389,7 +1473,7 @@ fn a_cancelled_or_failed_rescan_puts_the_folder_back_as_it_was() {
     assert!(as_it_was(h.state()));
     let message = h.state().message.as_ref().unwrap();
     assert!(message.error);
-    assert_eq!(message.text, "Rescan of X:\\data\\video failed: the scan stopped unexpectedly");
+    assert_eq!(message.text, format!("Rescan of {} failed: the scan stopped unexpectedly", video_path()));
 }
 
 /// Frame times while a real scan grows the tree on screen, and how far the window lags behind

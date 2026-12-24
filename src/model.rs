@@ -36,7 +36,8 @@ pub mod flags {
     pub const LINK: u8 = 4;
     /// A synthetic grouping node (e.g. `<NTFS metadata>`) that is skipped when building paths.
     pub const GROUP: u8 = 8;
-    /// A synthetic node whose descendants have no reliable path (e.g. `<Orphaned>`).
+    /// A node that, like its descendants, has no reliable path: `<Orphaned>`, or an item whose
+    /// name isn't valid Unicode.
     pub const NO_PATH: u8 = 16;
     /// A directory that a running scan has found but not read yet: its contents are still to
     /// come (see [`Tree::add_listing`](super::Tree::add_listing)). No finished scan has any.
@@ -1048,7 +1049,7 @@ mod tests {
         let orphans = t.add_child(root, "<Orphaned>", 0, flags::DIR | flags::NO_PATH);
         let lost = t.add_child(orphans, "lost.txt", 1, 0);
         t.finalize();
-        assert_eq!(t.path_of(mft).unwrap(), PathBuf::from("C:\\$MFT"));
+        assert_eq!(t.path_of(mft).unwrap(), Path::new("C:\\").join("$MFT"));
         assert_eq!(t.path_of(lost), None);
         assert_eq!(t.path_of(root).unwrap(), PathBuf::from("C:\\"));
     }

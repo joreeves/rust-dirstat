@@ -40,13 +40,13 @@ enum Command {
     Diff(DiffArgs),
     /// Check GitHub for a newer release.
     CheckUpdate,
-    /// Download and install the newest release (for copies installed with the installer).
+    /// Download and install the newest release (for copies installed with the Windows installer).
     Update,
 }
 
 #[derive(Args)]
 struct ScanArgs {
-    /// Drives or folders to scan, e.g. C:\ or D:\Projects. Several are combined into one report.
+    /// Drives or folders to scan, e.g. D:\Projects or /home. Several are combined into one report.
     #[arg(required = true, num_args = 1..)]
     paths: Vec<PathBuf>,
     /// auto = MFT when elevated on NTFS, else walk.
@@ -86,9 +86,9 @@ struct ScanArgs {
 
 #[derive(Args)]
 struct DiffArgs {
-    /// The left drive or folder, e.g. C:\ or D:\Photos.
+    /// The left drive or folder, e.g. D:\Photos or /home/me/Photos.
     left: PathBuf,
-    /// The right drive or folder, e.g. E:\ or F:\Backup\Photos.
+    /// The right drive or folder, e.g. E:\Photos or /mnt/backup/Photos.
     right: PathBuf,
     /// auto = MFT when elevated on NTFS, else walk.
     #[arg(long, value_enum, default_value_t = Method::Auto)]
@@ -185,7 +185,11 @@ fn install_update() -> ExitCode {
         Some(installer) if update::installed_copy() => installer,
         _ => {
             println!("{name} {} is available (you have {current}).", release.version);
-            println!("This copy wasn't installed with the installer: download the new version from {}", release.url);
+            if cfg!(windows) {
+                println!("This copy wasn't installed with the installer: download the new version from {}", release.url);
+            } else {
+                println!("Download it from {}", release.url);
+            }
             return ExitCode::FAILURE;
         }
     };

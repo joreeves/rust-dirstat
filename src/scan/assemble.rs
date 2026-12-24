@@ -340,7 +340,7 @@ mod tests {
         let root = tree.node(tree.root());
         assert_eq!((root.size, root.files, root.dirs), (80, 3, 2));
         assert!(tree.node(find(&tree, "big")).is_unreadable() && !tree.node(find(&tree, "big")).is_pending());
-        assert_eq!(tree.path_of(find(&tree, "s.txt")).unwrap(), PathBuf::from("X:\\data\\small\\s.txt"));
+        assert_eq!(tree.path_of(find(&tree, "s.txt")).unwrap(), Path::new("X:\\data").join("small/s.txt"));
         assert_eq!(tree.info.method, "walk");
         assert_eq!(tree.info.unreadable, 1);
         assert_eq!(tree.info.note.as_deref(), Some("MFT unavailable: not elevated"));
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!((root.size, root.files, root.dirs), (1105, 3, 3));
         assert_eq!(tree.path_of(tree.root()), None);
         assert_eq!(names(&tree, tree.root()), ["D:\\", "C:\\"]);
-        assert_eq!(tree.path_of(find(&tree, "a.txt")).unwrap(), PathBuf::from("C:\\Users\\a.txt"));
+        assert_eq!(tree.path_of(find(&tree, "a.txt")).unwrap(), Path::new("C:\\").join("Users/a.txt"));
         assert_eq!(tree.path_of(root.children[0]).unwrap(), PathBuf::from("D:\\"));
         assert_eq!(tree.info.method, "MFT + walk");
         assert_eq!(tree.info.elapsed, Duration::from_secs(2));
@@ -410,7 +410,7 @@ mod tests {
         // The same tree as a scan of everything gives, and still scanned the way it was.
         assert_eq!(outline(&tree), outline(&scan(vec![file("s.txt", 25), dir("deep")], Some(vec![file("movie.mkv", 9000)]))));
         assert_eq!(names(&tree, tree.root()), ["small", "big", "a.txt"]);
-        assert_eq!(tree.path_of(find(&tree, "movie.mkv")).unwrap(), PathBuf::from("X:\\data\\small\\deep\\movie.mkv"));
+        assert_eq!(tree.path_of(find(&tree, "movie.mkv")).unwrap(), Path::new("X:\\data").join("small/deep/movie.mkv"));
         assert_eq!((tree.info.method, tree.info.elapsed), ("walk", Duration::from_secs(1)));
         assert!(!tree.is_reachable(old));
 
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(root.name(), "C:\\");
         assert!(!root.is_synthetic());
         assert_eq!(tree.root_path(), Path::new("C:\\"));
-        assert_eq!(tree.path_of(find(&tree, "a.txt")).unwrap(), PathBuf::from("C:\\a.txt"));
+        assert_eq!(tree.path_of(find(&tree, "a.txt")).unwrap(), Path::new("C:\\").join("a.txt"));
         assert_eq!(tree.info.note.as_deref(), Some("slow; Q:\\ skipped: not a directory"));
     }
 
@@ -505,8 +505,8 @@ mod tests {
         };
         let original = mft_tree();
         assert_eq!(below(&tree, e), below(&original, original.root()));
-        assert_eq!(tree.path_of(find(&tree, "$MFT")).unwrap(), PathBuf::from("E:\\$MFT"));
-        assert_eq!(tree.path_of(find(&tree, "deep.dat")).unwrap(), PathBuf::from("E:\\Docs\\Sub\\deep.dat"));
+        assert_eq!(tree.path_of(find(&tree, "$MFT")).unwrap(), Path::new("E:\\").join("$MFT"));
+        assert_eq!(tree.path_of(find(&tree, "deep.dat")).unwrap(), Path::new("E:\\").join("Docs/Sub/deep.dat"));
         assert_eq!((tree.info.method, tree.info.bad_records), ("MFT + walk", 2));
         assert_eq!(tree.node(tree.root()).size, 4096 + 100 + 5000 + 1_000_000 + 7);
     }

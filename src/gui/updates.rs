@@ -121,9 +121,15 @@ impl App {
                 }
             }
             _ => {
-                let why = if self.installed { "This release has no installer" } else { "This copy wasn't installed with the installer" };
+                let what_to_do = if !cfg!(windows) {
+                    "Download the new version from the release page."
+                } else if self.installed {
+                    "This release has no installer, so download the new version from the release page."
+                } else {
+                    "This copy wasn't installed with the installer, so download the new version from the release page."
+                };
                 ui.hyperlink_to(RichText::new(format!("⬆ Update available: {}", release.tag)).strong(), &release.url)
-                    .on_hover_text(format!("You have {current}. {why}, so download the new version from the release page."));
+                    .on_hover_text(format!("You have {current}. {what_to_do}"));
             }
         }
     }

@@ -67,9 +67,51 @@ fn walk_counts_sizes_and_skips_junctions() {
     assert_eq!(progress.files.load(std::sync::atomic::Ordering::Relaxed), 4);
 }
 
+/// Linux has other disks, network shares and things like `/proc` mounted in folders.
+#[cfg(target_os = "linux")]
+#[test]
+fn mount_points_are_listed_but_not_followed() {
+    // `/dev` has some on every system, such as `/dev/pts`.
+    let dev = Path::new("/dev");
+    let tree = scan::scan(dev, Method::Walk, &Progress::new()).unwrap();
+    let root = tree.node(tree.root());
+    let mounted: Vec<_> = platform::mount_points().into_iter().filter(|p| p.parent() == Some(dev) && p.is_dir()).collect();
+    assert!(!mounted.is_empty());
+    for path in mounted {
+        let id = root.children.iter().find(|&&id| tree.path_of(id).as_deref() == Some(&*path)).expect("listed");
+        let n = tree.node(*id);
+        assert!(n.is_link() && n.size == 0 && n.children.is_empty(), "{}", path.display());
+    }
+
+    // Unless it is what the scan was asked for.
+    let tree = scan::scan(Path::new("/dev/pts"), Method::Walk, &Progress::new()).unwrap();
+    assert!(tree.node(tree.root()).is_dir() && find(&tree, "ptmx").is_some());
+}
+
+/// Linux allows any bytes in names. Those that aren't text are shown as well as possible, but
+/// the name shown isn't the file's: nothing may be opened or deleted by it.
+#[cfg(target_os = "linux")]
+#[test]
+fn names_that_are_not_unicode_have_no_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join(OsStr::from_bytes(b"caf\xe9.txt")), 3);
+    write(&dir.path().join(OsStr::from_bytes(b"d\xe9r")).join("inside.bin"), 40);
+    write(&dir.path().join("plain.txt"), 500);
+
+    let tree = scan::scan(dir.path(), Method::Walk, &Progress::new()).unwrap();
+    let r = tree.node(tree.root());
+    assert_eq!((r.size, r.files, r.dirs), (543, 3, 1), "they are counted like any other");
+    for name in ["caf\u{fffd}.txt", "d\u{fffd}r", "inside.bin"] {
+        assert_eq!(tree.path_of(find(&tree, name).unwrap()), None, "{name}");
+    }
+    assert!(tree.path_of(find(&tree, "plain.txt").unwrap()).is_some());
+}
+
 #[test]
 fn auto_method_falls_back_when_not_elevated() {
-    if platform::is_elevated() {
+    if cfg!(windows) && platform::is_elevated() {
         // Elevated runs (e.g. CI) take the MFT path, which may not see a just-created folder
         // until NTFS flushes it; tests/mft_admin.rs covers that path.
         return;
@@ -78,10 +120,12 @@ fn auto_method_falls_back_when_not_elevated() {
     write(&dir.path().join("f.bin"), 4096);
     let tree = scan::scan(dir.path(), Method::Auto, &Progress::new()).unwrap();
     assert_eq!(tree.node(tree.root()).size, 4096);
-    if cfg!(windows) && !platform::is_elevated() {
-        assert_eq!(tree.info.method, "walk");
+    assert_eq!(tree.info.method, "walk");
+    if cfg!(windows) {
         let note = tree.info.note.as_deref().unwrap_or_default();
         assert!(note.contains("MFT unavailable"), "note: {note}");
+    } else {
+        assert_eq!(tree.info.note, None, "there's no MFT scan to miss");
     }
 }
 

@@ -3,6 +3,7 @@
 //! On Windows `DirEntry::metadata` reuses the data returned by `FindNextFileW`, so listing a
 //! directory costs one enumeration and no per-file system calls.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -11,16 +12,17 @@ use rayon::prelude::*;
 
 use super::{Cancelled, Event, Feed, LISTING_CHUNK, Listing, Progress};
 use crate::model::{Entry, flags};
+use crate::platform;
 
 /// Walks `root` as location number `part`, sending each folder's contents to `feed` as soon
 /// as it has been read.
 pub fn walk(root: &Path, part: usize, progress: &Progress, feed: &Feed) -> Result<(), Cancelled> {
     let key = feed.root(part, root);
-    walk_dir(root, key, progress, feed);
+    walk_dir(root, key, &platform::mount_points(), progress, feed);
     if progress.is_cancelled() { Err(Cancelled) } else { Ok(()) }
 }
 
-fn walk_dir(path: &Path, key: u32, progress: &Progress, feed: &Feed) {
+fn walk_dir(path: &Path, key: u32, mounts: &HashSet<PathBuf>, progress: &Progress, feed: &Feed) {
     if progress.is_cancelled() {
         return;
     }
@@ -39,19 +41,30 @@ fn walk_dir(path: &Path, key: u32, progress: &Progress, feed: &Feed) {
             for entry in dir {
                 let Ok(entry) = entry else { continue };
                 let Ok(file_type) = entry.file_type() else { continue };
-                let name = entry.file_name().to_string_lossy().into_owned();
+                // A name that isn't valid Unicode is shown with the bad parts replaced. That
+                // doesn't lead back to the file, and could even be the name of another one.
+                let (name, no_path) = match entry.file_name().into_string() {
+                    Ok(name) => (name, 0),
+                    Err(name) => (name.to_string_lossy().into_owned(), flags::NO_PATH),
+                };
                 if file_type.is_symlink() {
                     // On Windows this is true for every name-surrogate reparse point (symlinks,
                     // junctions, mount points). Never follow them: they would double count or loop.
-                    entries_read.push(Entry { name, size: 0, flags: flags::LINK });
+                    entries_read.push(Entry { name, size: 0, flags: flags::LINK | no_path });
                 } else if file_type.is_dir() {
-                    new_subdirs.push(entry.path());
-                    entries_read.push(Entry { name, size: 0, flags: flags::DIR });
+                    let subdir = entry.path();
+                    if mounts.contains(&subdir) {
+                        // The same for what Linux has mounted in this place.
+                        entries_read.push(Entry { name, size: 0, flags: flags::LINK | no_path });
+                    } else {
+                        new_subdirs.push(subdir);
+                        entries_read.push(Entry { name, size: 0, flags: flags::DIR | no_path });
+                    }
                 } else {
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     files += 1;
                     bytes += size;
-                    entries_read.push(Entry { name, size, flags: 0 });
+                    entries_read.push(Entry { name, size, flags: no_path });
                 }
                 if entries_read.len() == LISTING_CHUNK {
                     send(std::mem::take(&mut entries_read), false, &mut new_subdirs, &mut subdirs);
@@ -70,5 +83,5 @@ fn walk_dir(path: &Path, key: u32, progress: &Progress, feed: &Feed) {
     // The last part goes out even if it is empty: it says the folder has been read. And all
     // of the folder goes out before anything inside its subfolders does.
     send(entries_read, unreadable, &mut new_subdirs, &mut subdirs);
-    subdirs.into_par_iter().for_each(|(p, key)| walk_dir(&p, key, progress, feed));
+    subdirs.into_par_iter().for_each(|(p, key)| walk_dir(&p, key, mounts, progress, feed));
 }
