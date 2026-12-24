@@ -19,7 +19,7 @@ use crate::model::{ScanInfo, Tree};
 /// Which scanner to use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Method {
-    /// MFT when possible (local NTFS volume, elevated), otherwise the directory walk.
+    /// MFT when possible (Windows, local NTFS volume, elevated), otherwise the directory walk.
     #[default]
     Auto,
     /// Raw NTFS MFT read only; fails instead of falling back.
@@ -183,6 +183,8 @@ fn scan_part(part: usize, path: &Path, method: Method, progress: &Progress, feed
     };
     let mut info = match method {
         Method::Walk => walk(None)?,
+        // There's no MFT scan that could have been: nothing to try, or to explain.
+        Method::Auto if !mft::SUPPORTED => walk(None)?,
         Method::Mft => {
             let tree = mft::scan(path, progress).map_err(|e| match e {
                 mft::MftError::Cancelled => anyhow::Error::new(Cancelled),

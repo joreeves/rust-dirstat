@@ -7,7 +7,7 @@ use eframe::egui::{self, Button, Color32, RichText};
 use super::App;
 use super::actions::{Action, ExportFormat};
 use crate::diff::Side;
-use crate::scan::Method;
+use crate::scan::{Method, mft};
 use crate::util::{format_count, format_size};
 
 impl App {
@@ -80,6 +80,9 @@ impl App {
                     }
                 });
             });
+            if !mft::SUPPORTED {
+                return; // Only one way to scan.
+            }
             ui.separator();
             ui.label("Scan method:");
             ui.add_enabled_ui(idle, |ui| {
@@ -96,7 +99,6 @@ impl App {
                 });
             });
             if !self.elevated
-                && cfg!(windows)
                 && ui.button("🛡 Restart as administrator").on_hover_text("Enables the fast NTFS MFT scan").clicked()
             {
                 actions.push(Action::Elevate);
@@ -148,7 +150,12 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(if self.elevated { "Administrator" } else { "Standard user" }).weak());
+                let user = match (self.elevated, cfg!(windows)) {
+                    (true, true) => "Administrator",
+                    (true, false) => "root",
+                    (false, _) => "Standard user",
+                };
+                ui.label(RichText::new(user).weak());
                 if let Some(release) = &self.update {
                     ui.separator();
                     self.update_notice(ui, release, actions);

@@ -1,7 +1,7 @@
 //! What fills the window while there is no tree to show: the welcome screen and the progress of
 //! a scan or comparison. Also the progress strip above a tree that is still growing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Button, ProgressBar, RichText};
@@ -10,7 +10,7 @@ use super::actions::Action;
 use super::compare::CompareJob;
 use super::scan_job::ScanJob;
 use super::{App, paths_label};
-use crate::scan::Progress;
+use crate::scan::{Progress, mft};
 use crate::util::{format_count, format_size};
 
 impl App {
@@ -45,6 +45,9 @@ impl App {
             ui.label("See where your disk space goes. Select one or more drives and click Scan, or open a folder.");
             ui.add_space(24.0);
             ui.allocate_ui(egui::vec2(600.0, 0.0), |ui| {
+                // Drive letters fit a small button; folders like /home need more room.
+                let letters = self.drives.iter().all(|d| d.root.as_os_str().len() <= 3);
+                let (button_width, bar_width) = if letters { (84.0, 440.0) } else { (180.0, 344.0) };
                 for d in &self.drives {
                     let used = d.total.saturating_sub(d.free);
                     let frac = if d.total == 0 { 0.0 } else { used as f32 / d.total as f32 };
@@ -52,8 +55,10 @@ impl App {
                         // The checkbox and the drive button both just (un)select the drive.
                         let mut ticked = self.selected_drives.contains(&d.root);
                         let tick = ui.checkbox(&mut ticked, "");
-                        let label = RichText::new(d.root.display().to_string()).size(18.0).strong();
-                        let button = ui.add_sized([84.0, 40.0], Button::new(label).selected(ticked));
+                        let label = RichText::new(drive_label(&d.root)).size(18.0).strong();
+                        let button = ui
+                            .add_sized([button_width, 40.0], Button::new(label).selected(ticked).truncate())
+                            .on_hover_text(d.root.display().to_string());
                         if tick.changed() || button.clicked() {
                             actions.push(Action::ToggleDrive(d.root.clone()));
                         }
@@ -65,7 +70,7 @@ impl App {
                                 format_size(d.total),
                                 format_size(d.free)
                             ));
-                            ui.add(ProgressBar::new(frac).desired_width(440.0).desired_height(10.0));
+                            ui.add(ProgressBar::new(frac).desired_width(bar_width).desired_height(10.0));
                         });
                     });
                     ui.add_space(8.0);
@@ -82,7 +87,7 @@ impl App {
                         actions.push(Action::OpenCompare);
                     }
                 });
-                if !self.elevated && cfg!(windows) {
+                if !self.elevated && mft::SUPPORTED {
                     ui.add_space(20.0);
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.label("Running without administrator rights: scans use the slower folder walk.");
@@ -93,6 +98,16 @@ impl App {
                 }
             });
         });
+    }
+}
+
+/// What a drive's button says: where it is or, if that is long, only the name at the end, which
+/// tells one USB stick from another.
+pub(super) fn drive_label(root: &Path) -> String {
+    let path = root.display().to_string();
+    match root.file_name() {
+        Some(name) if path.chars().count() > 16 => format!("…/{}", name.to_string_lossy()),
+        _ => path,
     }
 }
 
@@ -205,5 +220,22 @@ fn cancel_button(ui: &mut egui::Ui, progress: &Progress, actions: &mut Vec<Actio
     let cancelling = progress.is_cancelled();
     if ui.add_enabled(!cancelling, Button::new(if cancelling { "Cancelling…" } else { "Cancel" })).clicked() {
         actions.push(Action::CancelScan);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_drive_paths_are_shown_by_their_end() {
+        for (path, label) in [
+            ("C:\\", "C:\\"),
+            ("/", "/"),
+            ("/boot/efi", "/boot/efi"),
+            ("/run/media/me/Backup Disk", "…/Backup Disk"),
+        ] {
+            assert_eq!(drive_label(Path::new(path)), label);
+        }
     }
 }

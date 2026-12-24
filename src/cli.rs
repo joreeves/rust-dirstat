@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{self, Write};
+use std::path::MAIN_SEPARATOR;
 
 use crate::diff::{Diff, Side, Status, format_delta};
 use crate::model::{NodeId, Tree};
@@ -78,7 +79,7 @@ fn print_children(tree: &Tree, dir: NodeId, level: usize, opts: &ReportOptions, 
     let children = &parent.children;
     for &c in children.iter().take(opts.top) {
         let n = tree.node(c);
-        let name = if n.is_dir() { format!("{}\\", n.name()) } else { n.name().to_string() };
+        let name = if n.is_dir() { format!("{}{MAIN_SEPARATOR}", n.name()) } else { n.name().to_string() };
         let files = if n.is_dir() { format_count(n.files) } else { String::new() };
         writeln!(
             out,
@@ -191,7 +192,7 @@ fn print_diff_children(diff: &Diff, dir: NodeId, level: usize, opts: &DiffReport
     for &c in children.iter().take(opts.top) {
         let n = tree.node(c);
         let e = diff.entry(c);
-        let name = if n.is_dir() { format!("{}\\", n.name()) } else { n.name().to_string() };
+        let name = if n.is_dir() { format!("{}{MAIN_SEPARATOR}", n.name()) } else { n.name().to_string() };
         let size = |side: Side| if e.on(side) { format_size(e.size(side)) } else { "-".to_owned() };
         let what = diff.status_text(c).to_lowercase();
         writeln!(
@@ -284,7 +285,7 @@ mod tests {
         );
         let right = Tree::from_scan(
             "R:\\",
-            dir("R", vec![file("same.txt", 5), dir("photos", vec![file("a.jpg", 2000), file("b.jpg", 600), file("c.jpg", 50)])]),
+            dir("R", vec![file("same.txt", 5), dir("Photos", vec![file("a.jpg", 2000), file("b.jpg", 600), file("c.jpg", 50)])]),
         );
         let d = Diff::new(&left, &right);
         let opts = DiffReportOptions { top: 1, depth: 2, files: 2 };
@@ -299,7 +300,7 @@ mod tests {
         assert!(!text.contains("same.txt"), "identical items are left out: {text}");
         let lines: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("Largest file")).collect();
         assert!(lines[1].contains("-8.79 KiB") && lines[1].contains("old.iso"), "{text}");
-        assert!(lines[2].contains("+500 B") && lines[2].contains("Photos\\b.jpg"), "{text}");
+        assert!(lines[2].contains("+500 B") && lines[2].contains(&format!("Photos{MAIN_SEPARATOR}b.jpg")), "{text}");
 
         let same = Diff::new(&left, &left);
         let mut out = Vec::new();

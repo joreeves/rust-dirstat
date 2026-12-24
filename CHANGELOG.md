@@ -6,6 +6,18 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- rust-dirstat runs on Linux. Each release now has a `linux-x64.tar.gz` for 64-bit x86 systems with
+  glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later). It does what the Windows version
+  does, except for the fast MFT scan and updating itself. Some things work the way they do on Linux:
+  - The drives to choose from are the mounted local disks, such as `/` and `/home`.
+  - A scan stays on the disk it started on. What is mounted in a folder (other disks, network
+    shares, `/proc`) is listed, but not followed.
+  - Comparing takes `A.txt` and `a.txt` for two files.
+  - Deleting moves items to the trash.
+  - Files whose names aren't valid Unicode are counted, but can't be opened or deleted.
+
 ## [0.6.8] - 2026-12-24
 
 ### Changed

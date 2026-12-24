@@ -8,6 +8,7 @@ use eframe::egui::{self, Button, Color32, RichText};
 use super::App;
 use super::actions::{Action, ExportFormat};
 use crate::model::NodeId;
+use crate::platform::{self, TRASH};
 use crate::util::{format_count, format_size};
 
 pub(super) enum JobResult {
@@ -17,12 +18,19 @@ pub(super) enum JobResult {
 }
 
 impl App {
-    /// Moves `id` to the Recycle Bin in the background.
+    /// Whether something is mounted on `id` or anywhere inside it, at this moment. Such a thing
+    /// must not be deleted: it can't just be moved to the trash, so everything on the mounted
+    /// disk would be copied there and then erased.
+    pub(super) fn has_mounts(&self, id: NodeId) -> bool {
+        self.node_path(id).is_some_and(|path| platform::mount_points().iter().any(|m| m.starts_with(&path)))
+    }
+
+    /// Moves `id` to the Recycle Bin (or trash) in the background.
     pub(super) fn start_delete(&mut self, id: NodeId, ctx: &egui::Context) {
         let Some(path) = self.node_path(id) else { return };
         let (tx, ctx2, epoch) = (self.jobs_tx.clone(), ctx.clone(), self.epoch);
         self.jobs_running += 1;
-        self.info(format!("Moving {} to the Recycle Bin…", path.display()));
+        self.info(format!("Moving {} to the {TRASH}…", path.display()));
         std::thread::spawn(move || {
             let result = trash::delete(&path).map_err(|e| e.to_string());
             let _ = tx.send(JobResult::Deleted { epoch, node: id, path, result });
@@ -64,26 +72,15 @@ impl App {
                         self.treemap.invalidate();
                     }
                 }
-                self.info(format!("Moved {} to the Recycle Bin", path.display()));
+                self.info(format!("Moved {} to the {TRASH}", path.display()));
             }
         }
         None
     }
 
-    pub(super) fn export(&mut self, format: ExportFormat, ctx: &egui::Context) {
+    /// Writes the tree on screen to `path`.
+    pub(super) fn export(&mut self, format: ExportFormat, path: PathBuf, ctx: &egui::Context) {
         let Some(l) = &self.loaded else { return };
-        let (ext, label) = match format {
-            ExportFormat::Csv => ("csv", "CSV"),
-            ExportFormat::Json => ("json", "JSON"),
-        };
-        let Some(path) = rfd::FileDialog::new()
-            .set_title(format!("Export {label}"))
-            .add_filter(label, &[ext])
-            .set_file_name(format!("{}.{ext}", crate::APP_NAME))
-            .save_file()
-        else {
-            return;
-        };
         let tree = l.tree.clone();
         let tx = self.jobs_tx.clone();
         let ctx2 = ctx.clone();
@@ -105,17 +102,9 @@ impl App {
         });
     }
 
-    /// Writes the differences of the comparison on screen to a CSV file.
-    pub(super) fn export_diff(&mut self, ctx: &egui::Context) {
+    /// Writes the differences of the comparison on screen to `path`, as CSV.
+    pub(super) fn export_diff(&mut self, path: PathBuf, ctx: &egui::Context) {
         let Some(c) = &self.compared else { return };
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("Export the differences as CSV")
-            .add_filter("CSV", &["csv"])
-            .set_file_name(format!("{}-differences.csv", crate::APP_NAME))
-            .save_file()
-        else {
-            return;
-        };
         let diff = c.diff.clone();
         let tx = self.jobs_tx.clone();
         let ctx2 = ctx.clone();
@@ -142,7 +131,7 @@ impl App {
         let path = tree.path_of(id).map(|p| p.display().to_string()).unwrap_or_default();
         let response = egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
             ui.set_width(480.0);
-            ui.heading("Move to Recycle Bin?");
+            ui.heading(format!("Move to {TRASH}?"));
             ui.add_space(6.0);
             ui.label(RichText::new(&path).monospace());
             ui.add_space(4.0);
@@ -158,7 +147,7 @@ impl App {
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let delete = Button::new(RichText::new("Move to Recycle Bin").color(Color32::WHITE)).fill(Color32::from_rgb(190, 60, 45));
+                let delete = Button::new(RichText::new(format!("Move to {TRASH}")).color(Color32::WHITE)).fill(Color32::from_rgb(190, 60, 45));
                 if ui.add(delete).clicked() {
                     actions.push(Action::Delete(id));
                     ui.close();

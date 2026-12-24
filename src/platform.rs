@@ -1,9 +1,19 @@
-//! Thin OS helpers. Windows gets real implementations; other platforms get conservative stubs
-//! so the crate still builds there.
+//! Thin OS helpers for Windows and Linux. Other platforms get conservative stubs so the crate
+//! still builds there.
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Where deleted items go, as in "Move to ...".
+pub const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+/// The program that shows files and folders, as in "Reveal in ...".
+pub const FILE_MANAGER: &str = if cfg!(windows) { "Explorer" } else { "the file manager" };
+/// Whether names that differ only in case are the same file.
+pub const IGNORES_CASE: bool = cfg!(windows);
 
 /// A mounted drive, as shown in the GUI's drive picker.
 #[derive(Clone, Debug)]
@@ -16,6 +26,7 @@ pub struct DriveInfo {
 
 #[cfg(windows)]
 mod imp {
+    use std::collections::HashSet;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
@@ -176,6 +187,11 @@ mod imp {
         out
     }
 
+    /// None: a mounted folder is a reparse point here, which a walk doesn't follow anyway.
+    pub fn mount_points() -> HashSet<PathBuf> {
+        HashSet::new()
+    }
+
     /// Hides the console window when the process was started from Explorer (it owns a console
     /// nobody is looking at). Leaves it alone when launched from a terminal.
     pub fn detach_console_if_owned() {
@@ -217,9 +233,14 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use std::path::{Path, PathBuf};
+    use std::io;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
 
-    use super::DriveInfo;
+    #[cfg(target_os = "linux")]
+    pub use super::linux::{drives, is_elevated, mount_points};
+    #[cfg(not(target_os = "linux"))]
+    pub use stubs::{drives, is_elevated, mount_points};
 
     pub fn filesystem_name(_root: &Path) -> Option<String> {
         None
@@ -227,22 +248,45 @@ mod imp {
     pub fn file_id(_path: &Path) -> Option<(u32, u64)> {
         None
     }
-    pub fn is_elevated() -> bool {
-        false
-    }
     pub fn relaunch_elevated(_args: &[String]) -> bool {
         false
     }
     pub fn open_path(path: &Path) -> bool {
-        std::process::Command::new("xdg-open").arg(path).spawn().is_ok()
-    }
-    pub fn drives() -> Vec<DriveInfo> {
-        vec![DriveInfo { root: PathBuf::from("/"), filesystem: String::new(), total: 0, free: 0 }]
+        xdg_open(path).is_ok()
     }
     pub fn detach_console_if_owned() {}
+
+    /// Opens a file or folder in the program the desktop has for it.
+    pub fn xdg_open(path: &Path) -> io::Result<()> {
+        let mut command = Command::new("xdg-open");
+        let mut child = command.arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        // Someone has to ask how it ended, or it stays in the process list until this program ends.
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    mod stubs {
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+
+        use super::super::DriveInfo;
+
+        pub fn drives() -> Vec<DriveInfo> {
+            vec![DriveInfo { root: PathBuf::from("/"), filesystem: String::new(), total: 0, free: 0 }]
+        }
+        pub fn is_elevated() -> bool {
+            false
+        }
+        pub fn mount_points() -> HashSet<PathBuf> {
+            HashSet::new()
+        }
+    }
 }
 
-pub use imp::{detach_console_if_owned, drives, file_id, filesystem_name, is_elevated, open_path, relaunch_elevated};
+pub use imp::{
+    detach_console_if_owned, drives, file_id, filesystem_name, is_elevated, mount_points, open_path, relaunch_elevated,
+};
 
 /// Starts `command` and leaves it running, without handing it this process's standard input,
 /// output or error. For programs that have a window of their own (Explorer, the installer):
@@ -251,8 +295,8 @@ pub fn spawn_without_stdio(command: &mut Command) -> io::Result<()> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
 }
 
-/// Opens Explorer with `path` selected.
-pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
+/// Shows `path` in the [`FILE_MANAGER`]: selected on Windows, elsewhere just the folder it is in.
+pub fn reveal(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -260,9 +304,7 @@ pub fn reveal_in_explorer(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let dir = path.parent().unwrap_or(path);
-        std::process::Command::new("xdg-open").arg(dir).spawn()?;
-        Ok(())
+        imp::xdg_open(path.parent().unwrap_or(path))
     }
 }
 

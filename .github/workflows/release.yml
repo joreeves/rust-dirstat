@@ -1,6 +1,6 @@
-# Builds, tests and packages the Windows binary and installer, and publishes releases.
-#   - Every run (pull requests, pushes to main, manual runs): the zip, setup.exe and checksums
-#     are attached to the run as an artifact.
+# Builds, tests and packages the Windows and Linux versions, and publishes releases.
+#   - Every run (pull requests, pushes to main, manual runs): the installer and zip for Windows
+#     and the tar.gz for Linux are attached to the run as artifacts.
 #   - Releases are automatic: a push to main that changes the app is released as a new version
 #     (scripts/release-plan.ps1 decides what counts and picks the number). The run builds that
 #     version, commits it to main (Cargo.toml, Cargo.lock and the dated CHANGELOG.md section),
@@ -27,29 +27,28 @@ env:
   INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 30  # a full run takes about 10; don't let a hang hold the runner for hours
-    defaults:
-      run:
-        shell: pwsh
+  # Decides whether this run is a release, and what the packages are called.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      label: ${{ steps.version.outputs.label }}
+      release: ${{ steps.version.outputs.release }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # history and tags, to compare with the last release
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - uses: Swatinem/rust-cache@v2
 
       - name: Work out the version
         id: version
+        shell: pwsh
         run: |
           # On main, a push that changes the app becomes a release: the script sets the new
-          # version in Cargo.toml and Cargo.lock and dates the CHANGELOG.md notes, so
-          # everything below builds that version.
+          # version in Cargo.toml and Cargo.lock and dates the CHANGELOG.md notes. The other
+          # jobs get those files, so they build that version.
           $main = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/main'
           $plan = ./scripts/release-plan.ps1 -Apply:$main | Select-Object -Last 1
           $release = $main -and $plan.Changed
@@ -63,6 +62,40 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "label=$label" >> $env:GITHUB_OUTPUT
           "release=$($release.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v7
+        if: steps.version.outputs.release == 'true'
+        with:
+          name: release-files
+          path: |
+            Cargo.toml
+            Cargo.lock
+            CHANGELOG.md
+            release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 30  # a full run takes about 10; don't let a hang hold the runner for hours
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # A release: the files with the new version in them, which this build then has too.
+      - uses: actions/download-artifact@v8
+        if: needs.plan.outputs.release == 'true'
+        with:
+          name: release-files
 
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -99,20 +132,15 @@ jobs:
       - name: Package
         id: package
         run: |
-          $name = "rust-dirstat-${{ steps.version.outputs.label }}-windows-x64"
+          $name = "rust-dirstat-${{ needs.plan.outputs.label }}-windows-x64"
           # Portable zip.
           New-Item -ItemType Directory -Force dist/$name | Out-Null
           Copy-Item target/release/rust-dirstat.exe, README.md, CHANGELOG.md, LICENSE dist/$name
           Compress-Archive -Path dist/$name/* -DestinationPath dist/$name.zip
           Remove-Item -Recurse dist/$name
           # Installer.
-          & $env:ISCC /Q "/DAppVersion=${{ steps.version.outputs.version }}" "/DOutputName=$name-setup" installer/rust-dirstat.iss
+          & $env:ISCC /Q "/DAppVersion=${{ needs.plan.outputs.version }}" "/DOutputName=$name-setup" installer/rust-dirstat.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-          # Checksums.
-          Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
-            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Set-Content dist/SHA256SUMS.txt -Encoding ascii
-          Get-Content dist/SHA256SUMS.txt
           "name=$name" >> $env:GITHUB_OUTPUT
 
       - name: Test the installer
@@ -193,7 +221,7 @@ jobs:
           # Over the previous release, PATH already has the folder; a first install adds it.
           if ($old) { ExpectBroadcasts $before 0 0 'the upgrade' } else { ExpectBroadcasts $before 1 9 'the first install' }
           $out = & $exe --version
-          if ($out -ne "rust-dirstat ${{ steps.version.outputs.version }}") { throw "unexpected --version output: $out" }
+          if ($out -ne "rust-dirstat ${{ needs.plan.outputs.version }}") { throw "unexpected --version output: $out" }
           if (Test-Path (Join-Path $dir 'dirstat.exe')) { throw "upgrade left the old dirstat.exe behind" }
           if (-not (Test-Path $shortcut)) { throw "no Start menu shortcut at $shortcut" }
           $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
@@ -246,29 +274,128 @@ jobs:
           path: dist/*
           retention-days: 14
 
+  linux:
+    needs: plan
+    runs-on: ubuntu-latest
+    # A program built on one version of Linux's C library doesn't run with older ones. The one
+    # in Ubuntu 22.04 (glibc 2.35) is old enough for the systems people use, and in a container
+    # it stays available when GitHub retires its 22.04 runners.
+    container: ubuntu:22.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install what building and testing need
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -q
+          # A compiler and git; then a virtual display, and what a desktop has for windows.
+          apt-get install -qy --no-install-recommends build-essential ca-certificates curl git \
+            xvfb xauth libegl1 libgl1 libgl1-mesa-dri libx11-xcb1 libxcursor1 libxi6 libxkbcommon-x11-0 \
+            libxrandr2 mesa-vulkan-drivers
+
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v8
+        if: needs.plan.outputs.release == 'true'
+        with:
+          name: release-files
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        id: package
+        run: |
+          name="rust-dirstat-${{ needs.plan.outputs.label }}-linux-x64"
+          mkdir -p "dist/$name"
+          cp target/release/rust-dirstat README.md CHANGELOG.md LICENSE "dist/$name/"
+          tar -C dist --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
+          rm -r "dist/$name"
+          ls -l dist
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Test the package
+        env:
+          DIRSTAT_NO_UPDATE_CHECK: 1
+        run: |
+          dir=$(mktemp -d)
+          tar -C "$dir" -xzf "dist/${{ steps.package.outputs.name }}.tar.gz"
+          app="$dir/${{ steps.package.outputs.name }}/rust-dirstat"
+          version=$("$app" --version)
+          echo "$version"
+          [ "$version" = "rust-dirstat ${{ needs.plan.outputs.version }}" ]
+          "$app" scan /usr/share --top 3 --files 1
+          # The window opens and is still there after a while (124: timeout had to stop it).
+          status=0
+          xvfb-run -a timeout 15 "$app" gui /usr/share || status=$?
+          if [ "$status" -ne 124 ]; then echo "the window closed by itself, with exit code $status"; exit 1; fi
+          echo "The window opened and stayed open."
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: dist/*
+          retention-days: 14
+
+  # Collects both builds. On main, when the app has changed, it publishes them.
+  release:
+    needs: [plan, windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rust-dirstat-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: |
+          cd dist
+          name="rust-dirstat-${{ needs.plan.outputs.label }}"
+          sha256sum "$name-linux-x64.tar.gz" "$name-windows-x64-setup.exe" "$name-windows-x64.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/download-artifact@v8
+        if: needs.plan.outputs.release == 'true'
+        with:
+          name: release-files
+
       - name: Publish the release
-        if: steps.version.outputs.release == 'true'
+        if: needs.plan.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.plan.outputs.version }}
         run: |
-          $tag = "v${{ steps.version.outputs.version }}"
           # If something was merged while this run was building, leave the release to the run
           # for that newer commit: it includes these changes too.
           git fetch --quiet origin main
-          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
-          if ((git rev-parse origin/main) -ne $env:GITHUB_SHA) {
-            "::notice::main moved on while this run was building; the run for the newer commit releases these changes."
+          if [ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]; then
+            echo "::notice::main moved on while this run was building; the run for the newer commit releases these changes."
             exit 0
-          }
+          fi
           # Record the version on main, then tag that commit and publish the release.
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit --quiet -m "Release $tag" -- Cargo.toml Cargo.lock CHANGELOG.md
-          if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
+          git commit --quiet -m "Release $TAG" -- Cargo.toml Cargo.lock CHANGELOG.md
           git push --quiet origin HEAD:main
-          if ($LASTEXITCODE -ne 0) { throw "git push failed" }
-          $commit = git rev-parse HEAD
-          gh release create $tag (Get-ChildItem dist -File).FullName --target $commit `
-            --title "rust-dirstat $tag" --notes-file release-notes.md
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
-          "Published https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
+          gh release create "$TAG" dist/* --target "$(git rev-parse HEAD)" \
+            --title "rust-dirstat $TAG" --notes-file release-notes.md
+          echo "Published https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"

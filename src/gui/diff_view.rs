@@ -9,6 +9,7 @@ use super::columns::Columns;
 use super::tree_view::{CHROME_WIDTH, NAME_MIN_WIDTH, expander, handle_keys, icon, node_table, right, row_height};
 use crate::diff::{Diff, Side, Status, format_delta};
 use crate::model::NodeId;
+use crate::platform::FILE_MANAGER;
 use crate::util::{format_count, format_size};
 
 /// The default and the narrowest width of the columns after Name: Left, Right, Difference and
@@ -185,7 +186,7 @@ pub fn context_menu(ui: &mut egui::Ui, diff: &Diff, id: NodeId, actions: &mut Ve
         }
     };
     for side in [Side::Left, Side::Right] {
-        item(ui, has_path(side), &format!("Reveal {} in Explorer", side.label()), Action::RevealIn(id, side));
+        item(ui, has_path(side), &format!("Reveal {} in {FILE_MANAGER}", side.label()), Action::RevealIn(id, side));
     }
     for side in [Side::Left, Side::Right] {
         item(ui, has_path(side), &format!("Copy {} path", side.label()), Action::CopyPathIn(id, side));

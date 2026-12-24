@@ -39,6 +39,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Sizes of the mounted disks, and whether this is root.
+rustix = { version = "1.1", features = ["fs", "process"] }
+
 # build.rs embeds the icon and version details in the exe.
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
@@ -55,6 +59,8 @@ tempfile = "3.27"
 opt-level = 3
 lto = "thin"
 codegen-units = 4
+# Leaves the names of all functions out of the Linux program (5 of its 30 MB).
+strip = true
 
 [profile.dev.package."*"]
 opt-level = 2

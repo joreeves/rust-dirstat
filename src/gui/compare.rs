@@ -13,6 +13,7 @@ use super::actions::Action;
 use super::view::View;
 use super::{App, diff_view};
 use crate::diff::{self, Diff, Side};
+use crate::platform::IGNORES_CASE;
 use crate::scan::{self, Cancelled, Progress};
 
 /// A comparison on screen.
@@ -54,7 +55,7 @@ impl CompareDialog {
             return Err("The right location isn't a drive or folder.");
         }
         let (l, r) = (scan::normalize_root(Path::new(left)), scan::normalize_root(Path::new(right)));
-        if l.to_string_lossy().to_lowercase() == r.to_string_lossy().to_lowercase() {
+        if l == r || (IGNORES_CASE && l.to_string_lossy().to_lowercase() == r.to_string_lossy().to_lowercase()) {
             return Err("Choose two different locations.");
         }
         Ok([PathBuf::from(left), PathBuf::from(right)])
@@ -149,11 +150,14 @@ impl App {
     }
 
     pub(super) fn compare_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let drives = &self.drives;
+        let (drives, choosing) = (&self.drives, self.dialog.is_some());
         let Some(dialog) = &mut self.compare_dialog else { return };
         // Only Compare, Cancel and Escape close it: a stray click outside keeps what was typed.
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Modal::new(egui::Id::unique("compare-dialog")).show(ctx, |ui| {
+            if choosing {
+                ui.disable();
+            }
             ui.set_width(600.0);
             ui.heading("Compare two drives or folders");
             ui.add_space(4.0);
@@ -164,7 +168,8 @@ impl App {
                     ui.label(if side == Side::Left { "Left:" } else { "Right:" });
                     // A fixed size: in a grid, a text field would otherwise shrink to nothing.
                     let size = [330.0, ui.spacing().interact_size.y];
-                    ui.add_sized(size, egui::TextEdit::singleline(field).hint_text("A drive or folder, e.g. D:\\Photos"));
+                    let example = if cfg!(windows) { "D:\\Photos" } else { "/home/me/Photos" };
+                    ui.add_sized(size, egui::TextEdit::singleline(field).hint_text(format!("A drive or folder, e.g. {example}")));
                     ui.menu_button("💽 Drive", |ui| {
                         for d in drives {
                             if ui.button(d.root.display().to_string()).clicked() {

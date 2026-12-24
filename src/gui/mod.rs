@@ -3,6 +3,7 @@
 mod actions;
 mod columns;
 mod compare;
+mod dialogs;
 mod diff_view;
 mod ext_view;
 mod jobs;
@@ -26,12 +27,12 @@ use eframe::egui;
 
 use self::actions::Action;
 use self::compare::{CompareDialog, CompareJob, Compared};
+use self::dialogs::{OpenDialog, Purpose};
 use self::jobs::JobResult;
 use self::scan_job::{Loaded, ScanJob};
 use self::treemap_view::{Source, TreemapView};
 use self::updates::UpdateJob;
 use self::view::{View, apply_view_action};
-use crate::diff::Side;
 use crate::model::{NodeId, Tree};
 use crate::platform::{self, DriveInfo};
 use crate::scan::Method;
@@ -182,6 +183,8 @@ pub struct App {
     /// Shown instead of `loaded` after comparing two locations.
     compared: Option<Compared>,
     compare_dialog: Option<CompareDialog>,
+    /// A file dialog that is open.
+    dialog: Option<OpenDialog>,
     treemap: TreemapView,
     /// Counts the trees shown so far, so a job's result is never applied to a later tree.
     epoch: u64,
@@ -220,6 +223,7 @@ impl App {
             compare_job: None,
             compared: None,
             compare_dialog: None,
+            dialog: None,
             treemap: TreemapView::default(),
             epoch: 0,
             jobs_tx,
@@ -279,6 +283,7 @@ impl App {
         self.poll_scan();
         self.poll_compare();
         self.poll_jobs();
+        self.poll_dialog(ctx);
         if let Some((_, id)) = self.rescan_waiting.take().filter(|&(epoch, _)| epoch == self.epoch) {
             self.start_rescan(id, ctx);
         }
@@ -303,11 +308,7 @@ impl App {
                     self.start_compare(paths, ctx);
                 }
             }
-            Action::ChooseFolder => {
-                if let Some(path) = rfd::FileDialog::new().set_title("Choose a folder to analyze").pick_folder() {
-                    self.start_scan(vec![path], ctx);
-                }
-            }
+            Action::ChooseFolder => self.ask_path(Purpose::Scan, ctx),
             Action::CancelScan => {
                 if let Some(job) = &self.scan {
                     job.progress.cancel.store(true, Ordering::Relaxed);
@@ -345,9 +346,9 @@ impl App {
             }
             Action::Reveal(id) => {
                 if let Some(p) = self.node_path(id)
-                    && let Err(e) = platform::reveal_in_explorer(&p)
+                    && let Err(e) = platform::reveal(&p)
                 {
-                    self.error(format!("Could not open Explorer: {e}"));
+                    self.error(format!("Could not open {}: {e}", platform::FILE_MANAGER));
                 }
             }
             Action::CopyPath(id) => {
@@ -359,24 +360,16 @@ impl App {
             Action::AskDelete(_) | Action::Delete(_) | Action::Rescan(_) if self.scan.is_some() => {
                 self.info("Deleting and rescanning have to wait until the scan has finished");
             }
+            Action::AskDelete(id) | Action::Delete(id) if self.has_mounts(id) => {
+                let path = self.node_path(id).unwrap_or_default();
+                self.error(format!("{} can't be moved to the {}: a disk or share is mounted there", path.display(), platform::TRASH));
+            }
             Action::AskDelete(id) => self.confirm_delete = Some(id),
             Action::Delete(id) => self.start_delete(id, ctx),
             Action::Rescan(id) => self.start_rescan(id, ctx),
-            Action::Export(_) if self.compared.is_some() => self.export_diff(ctx),
-            Action::Export(format) => self.export(format, ctx),
+            Action::Export(format) => self.ask_path(Purpose::Export(format), ctx),
             Action::OpenCompare => self.open_compare_dialog(),
-            Action::BrowseCompare(side) => {
-                let title = format!("Choose the {} folder to compare", side.label());
-                if let Some(path) = rfd::FileDialog::new().set_title(title).pick_folder()
-                    && let Some(dialog) = &mut self.compare_dialog
-                {
-                    let field = match side {
-                        Side::Left => &mut dialog.left,
-                        Side::Right => &mut dialog.right,
-                    };
-                    *field = path.display().to_string();
-                }
-            }
+            Action::BrowseCompare(side) => self.ask_path(Purpose::Compare(side), ctx),
             Action::Compare(left, right) => self.start_compare([left, right], ctx),
             Action::ShowIdentical(show) => {
                 if let Some(c) = &mut self.compared {
@@ -386,9 +379,9 @@ impl App {
             }
             Action::RevealIn(id, side) => {
                 if let Some(p) = self.compared.as_ref().and_then(|c| c.diff.path(id, side))
-                    && let Err(e) = platform::reveal_in_explorer(&p)
+                    && let Err(e) = platform::reveal(&p)
                 {
-                    self.error(format!("Could not open Explorer: {e}"));
+                    self.error(format!("Could not open {}: {e}", platform::FILE_MANAGER));
                 }
             }
             Action::CopyPathIn(id, side) => {
@@ -417,6 +410,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
+        if self.dialog.is_some() {
+            ui.disable();
+        }
         let mut actions = Vec::new();
 
         egui::Panel::top("toolbar").show(ui, |ui| {

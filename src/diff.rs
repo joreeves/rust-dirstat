@@ -5,7 +5,7 @@
 //! much differs inside them and the treemap shows only the differences.
 //!
 //! Matching rules:
-//! - Items match by name, ignoring case as Windows does.
+//! - Items match by name, ignoring case on Windows, where it makes no difference.
 //! - A file and a folder with the same name are different items.
 //! - Files are compared by size only, so two files of the same size count as the same.
 
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::model::{NodeId, ScanInfo, Tree, flags};
+use crate::platform::IGNORES_CASE;
 use crate::scan::{self, Cancelled, Method, Progress};
 use crate::util::{format_count, format_size};
 
@@ -186,7 +187,11 @@ fn keys<'a>(tree: &'a Tree, dir: NodeId, out: &mut Vec<Key<'a>>) {
     out.clear();
     out.extend(tree.node(dir).children.iter().map(|&id| {
         let n = tree.node(id);
-        let name = if n.name().chars().any(char::is_uppercase) { Cow::Owned(n.name().to_lowercase()) } else { Cow::Borrowed(n.name()) };
+        let name = if IGNORES_CASE && n.name().chars().any(char::is_uppercase) {
+            Cow::Owned(n.name().to_lowercase())
+        } else {
+            Cow::Borrowed(n.name())
+        };
         Key { name, dir: n.is_dir(), id }
     }));
     // Names that differ only in case on the same side pair up in name order.
@@ -450,6 +455,11 @@ mod tests {
             .unwrap_or_else(|| panic!("{path} not in the comparison"))
     }
 
+    /// `name` where its case makes a difference, `other_case` where it doesn't.
+    fn cased(name: &'static str, other_case: &'static str) -> &'static str {
+        if IGNORES_CASE { other_case } else { name }
+    }
+
     fn sample() -> Diff {
         let left = Tree::from_scan(
             "L:\\",
@@ -467,8 +477,12 @@ mod tests {
             "R:\\",
             dir("R", vec![
                 dir("Same", vec![file("a.txt", 10), file("b.txt", 20)]),
-                dir("photos", vec![file("ONE.jpg", 1000), file("two.jpg", 2500), file("new.jpg", 800)]),
-                file("readme.txt", 100),
+                dir(cased("Photos", "photos"), vec![
+                    file(cased("one.jpg", "ONE.jpg"), 1000),
+                    file("two.jpg", 2500),
+                    file("new.jpg", 800),
+                ]),
+                file(cased("Readme.TXT", "readme.txt"), 100),
                 file("big.iso", 4000),
                 dir("NewStuff", vec![file("y.bin", 40)]),
                 dir("clash", vec![file("inner.dat", 9)]),
@@ -479,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_by_name_ignoring_case_and_sizes_the_differences() {
+    fn matches_by_name_and_sizes_the_differences() {
         let d = sample();
         let t = &d.tree;
         let root = d.entry(t.root());
@@ -490,15 +504,15 @@ mod tests {
         let same = find(&d, "Same");
         assert_eq!((t.node(same).size, d.entry(same).changes, d.entry(same).status), (0, 0, Status::Same));
 
-        // Case differences still match; the left name is kept.
+        // Where case makes no difference, names still match; the left one is kept.
         let photos = find(&d, "Photos");
         let e = d.entry(photos);
         assert_eq!((e.left, e.right, e.status), (3500, 4300, Status::LargerRight));
-        assert_eq!(d.entry(find(&d, "Photos\\one.jpg")).status, Status::Same);
-        let two = find(&d, "Photos\\two.jpg");
+        assert_eq!(d.entry(find(&d, "Photos/one.jpg")).status, Status::Same);
+        let two = find(&d, "Photos/two.jpg");
         assert_eq!((t.node(two).size, d.entry(two).status), (500, Status::LargerRight));
-        assert_eq!(d.entry(find(&d, "Photos\\gone.jpg")).status, Status::OnlyLeft);
-        assert_eq!(d.entry(find(&d, "Photos\\new.jpg")).status, Status::OnlyRight);
+        assert_eq!(d.entry(find(&d, "Photos/gone.jpg")).status, Status::OnlyLeft);
+        assert_eq!(d.entry(find(&d, "Photos/new.jpg")).status, Status::OnlyRight);
         // Folder size = bytes that differ inside: 500 + 500 + 800.
         assert_eq!(t.node(photos).size, 1800);
         assert_eq!(e.changes, 3);
@@ -510,8 +524,8 @@ mod tests {
         // One-sided folders are copied whole, empty folders included.
         let old = find(&d, "OldStuff");
         assert_eq!((t.node(old).size, d.entry(old).status, d.entry(old).changes), (300, Status::OnlyLeft, 2));
-        assert_eq!(d.entry(find(&d, "OldStuff\\empty")).status, Status::OnlyLeft);
-        assert_eq!(d.entry(find(&d, "NewStuff\\y.bin")).status, Status::OnlyRight);
+        assert_eq!(d.entry(find(&d, "OldStuff/empty")).status, Status::OnlyLeft);
+        assert_eq!(d.entry(find(&d, "NewStuff/y.bin")).status, Status::OnlyRight);
 
         // A file and a folder with the same name are two different items.
         let clashes: Vec<Status> =
@@ -527,6 +541,16 @@ mod tests {
         let first = t.node(t.root()).children[0];
         assert_eq!(t.node(first).name(), "Photos");
         assert_eq!(t.node(t.root()).size, 1800 + 1000 + 300 + 40 + 7 + 9 + 20);
+    }
+
+    #[test]
+    fn names_that_differ_in_case_are_one_item_only_where_case_makes_no_difference() {
+        let left = Tree::from_scan("L", dir("L", vec![file("Notes.txt", 5), dir("Sub", vec![file("a", 1)])]));
+        let right = Tree::from_scan("R", dir("R", vec![file("notes.txt", 5), dir("sub", vec![file("a", 1)])]));
+        let d = Diff::new(&left, &right);
+        let items = |s: Status| d.totals[s.index()].items;
+        let counts = (items(Status::Same), items(Status::OnlyLeft), items(Status::OnlyRight));
+        assert_eq!(counts, if IGNORES_CASE { (2, 0, 0) } else { (0, 2, 2) });
     }
 
     #[test]
@@ -553,12 +577,12 @@ mod tests {
     #[test]
     fn paths_on_each_side() {
         let d = sample();
-        let two = find(&d, "Photos\\two.jpg");
-        assert_eq!(d.path(two, Side::Left).unwrap(), Path::new("L:\\Photos\\two.jpg"));
-        assert_eq!(d.path(two, Side::Right).unwrap(), Path::new("R:\\Photos\\two.jpg"));
-        let gone = find(&d, "Photos\\gone.jpg");
+        let two = find(&d, "Photos/two.jpg");
+        assert_eq!(d.path(two, Side::Left).unwrap(), Path::new("L:\\").join("Photos/two.jpg"));
+        assert_eq!(d.path(two, Side::Right).unwrap(), Path::new("R:\\").join("Photos/two.jpg"));
+        let gone = find(&d, "Photos/gone.jpg");
         assert!(d.path(gone, Side::Right).is_none());
-        assert_eq!(d.display_path(two), "Photos\\two.jpg");
+        assert_eq!(Path::new(&d.display_path(two)), Path::new("Photos/two.jpg"));
         assert_eq!(d.display_path(d.tree.root()), "L:\\  ↔  R:\\");
         assert_eq!(d.left.root, Path::new("L:\\"));
         assert_eq!(d.right.files, 11);
