@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use eframe::egui::{self, Button, Color32, RichText};
+use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextStyle, TextWrapMode, WidgetText};
 
 use super::App;
 use super::actions::{Action, ExportFormat};
@@ -106,50 +106,11 @@ impl App {
         });
     }
 
+    /// The status bar. The right end comes first, so that whatever a scan is called there is
+    /// always room for messages and the update button. The rest gets what is left.
     pub(super) fn status_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
-            if let Some(l) = &self.loaded {
-                let t = &l.tree;
-                let root = t.node(t.root());
-                let totals = format!("{}  •  {} files  •  {} folders", format_size(root.size), format_count(root.files), format_count(root.dirs));
-                if l.view.scanning {
-                    ui.label(format!("{totals}  •  so far"));
-                } else {
-                    ui.label(format!("{totals}  •  {} in {:.1} s", t.info.method, t.info.elapsed.as_secs_f64()));
-                }
-                if t.info.unreadable > 0 {
-                    ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(t.info.unreadable))).color(Color32::from_rgb(230, 160, 40)));
-                }
-                if let Some(sel) = l.view.selected.filter(|&s| t.is_reachable(s)) {
-                    ui.separator();
-                    let n = t.node(sel);
-                    let path = t.path_of(sel).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
-                    ui.label(format!("{}  ({})", path, format_size(n.size)));
-                }
-            } else if let Some(c) = &self.compared {
-                let d = &c.diff;
-                let (lm, rm) = (d.left.info.method, d.right.info.method);
-                let method = if lm == rm { lm.to_string() } else { format!("{lm} + {rm}") };
-                ui.label(format!(
-                    "Left {}  •  Right {}  •  {} differences  •  {} in {:.1} s",
-                    format_size(d.left.size),
-                    format_size(d.right.size),
-                    format_count(u64::from(d.changes())),
-                    method,
-                    d.elapsed.as_secs_f64()
-                ));
-                let unreadable = d.left.info.unreadable + d.right.info.unreadable;
-                if unreadable > 0 {
-                    ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(unreadable))).color(Color32::from_rgb(230, 160, 40)));
-                }
-                if let Some(sel) = c.view.selected {
-                    ui.separator();
-                    let e = d.entry(sel);
-                    let side = |s: Side| if e.on(s) { format_size(e.size(s)) } else { "—".to_owned() };
-                    ui.label(format!("{}  (left {}, right {})", d.display_path(sel), side(Side::Left), side(Side::Right)));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let user = match (self.elevated, cfg!(windows)) {
                     (true, true) => "Administrator",
                     (true, false) => "root",
@@ -165,9 +126,72 @@ impl App {
                 {
                     ui.separator();
                     let color = if m.error { Color32::from_rgb(235, 90, 70) } else { ui.visuals().text_color() };
-                    ui.label(RichText::new(&m.text).color(color));
+                    short_label(ui, RichText::new(&m.text).color(color), ui.available_width() * 0.5);
+                    ui.add_space(8.0);
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| self.totals(ui));
             });
         });
     }
+
+    /// What is on screen: its totals, and the selected item.
+    fn totals(&self, ui: &mut egui::Ui) {
+        if let Some(l) = &self.loaded {
+            let t = &l.tree;
+            let root = t.node(t.root());
+            let totals = format!("{}  •  {} files  •  {} folders", format_size(root.size), format_count(root.files), format_count(root.dirs));
+            if l.view.scanning {
+                ui.label(format!("{totals}  •  so far"));
+            } else {
+                ui.label(format!("{totals}  •  {} in {:.1} s", t.info.method, t.info.elapsed.as_secs_f64()));
+            }
+            if t.info.unreadable > 0 {
+                ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(t.info.unreadable))).color(Color32::from_rgb(230, 160, 40)));
+            }
+            if let Some(sel) = l.view.selected.filter(|&s| t.is_reachable(s)) {
+                ui.separator();
+                let n = t.node(sel);
+                let path = t.path_of(sel).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
+                path_label(ui, path, format!("({})", format_size(n.size)));
+            }
+        } else if let Some(c) = &self.compared {
+            let d = &c.diff;
+            let (lm, rm) = (d.left.info.method, d.right.info.method);
+            let method = if lm == rm { lm.to_string() } else { format!("{lm} + {rm}") };
+            ui.label(format!(
+                "Left {}  •  Right {}  •  {} differences  •  {} in {:.1} s",
+                format_size(d.left.size),
+                format_size(d.right.size),
+                format_count(u64::from(d.changes())),
+                method,
+                d.elapsed.as_secs_f64()
+            ));
+            let unreadable = d.left.info.unreadable + d.right.info.unreadable;
+            if unreadable > 0 {
+                ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(unreadable))).color(Color32::from_rgb(230, 160, 40)));
+            }
+            if let Some(sel) = c.view.selected {
+                ui.separator();
+                let e = d.entry(sel);
+                let side = |s: Side| if e.on(s) { format_size(e.size(s)) } else { "—".to_owned() };
+                path_label(ui, d.display_path(sel), format!("(left {}, right {})", side(Side::Left), side(Side::Right)));
+            }
+        }
+    }
+}
+
+/// A path and then `details`, which stay in view: a path that is too long for both is shortened.
+fn path_label(ui: &mut egui::Ui, path: String, details: String) {
+    let details = WidgetText::from(details).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body);
+    short_label(ui, path, ui.available_width() - details.size().x - ui.spacing().item_spacing.x);
+    ui.label(details);
+}
+
+/// A label on one line, at most `width` wide. Text that is longer ends in "…" and is shown in full
+/// when the pointer is over it.
+pub(super) fn short_label(ui: &mut egui::Ui, text: impl Into<WidgetText>, width: f32) {
+    ui.scope(|ui| {
+        ui.set_max_width(width.max(0.0));
+        ui.add(egui::Label::new(text).truncate());
+    });
 }

@@ -4,7 +4,7 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, RichText, 
 use egui_extras::TableBuilder;
 
 use super::View;
-use super::actions::{Action, context_menu};
+use super::actions::{Action, can_delete, context_menu};
 use super::columns::Columns;
 use crate::model::{Node, NodeId, Tree};
 use crate::util::{format_count, format_size};
@@ -77,7 +77,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                     }
                     let label = ui.label(text);
                     if n.is_unreadable() {
-                        label.on_hover_text("This folder could not be read (access denied?)");
+                        label.on_hover_text("This folder, or part of it, could not be read (access denied?)");
                     } else if n.is_pending() {
                         label.on_hover_text("The scan hasn't read this folder yet");
                     }
@@ -189,9 +189,11 @@ fn percent_bar(ui: &mut egui::Ui, tree: &Tree, id: NodeId, depth: u16) {
 }
 
 /// Arrow keys move the selection and Left/Right collapse/expand. When `editable`, Enter opens
-/// a file and Delete deletes; otherwise Enter only expands or collapses folders.
+/// a file and Delete deletes; otherwise Enter only expands or collapses folders. While a dialog
+/// or a menu is open the keys are meant for that.
 pub(super) fn handle_keys(ui: &egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Action>, editable: bool) {
-    if ui.ctx().egui_wants_keyboard_input() || view.rows.is_empty() {
+    let elsewhere = !view.keys || ui.ctx().egui_wants_keyboard_input() || egui::Popup::is_any_open(ui.ctx());
+    if elsewhere || view.rows.is_empty() {
         return;
     }
     let (down, up, right, left, enter, delete, home, end) = ui.input(|i| {
@@ -242,7 +244,7 @@ pub(super) fn handle_keys(ui: &egui::Ui, tree: &Tree, view: &View, actions: &mut
     } else if enter && editable {
         actions.push(Action::Open(sel));
     }
-    if editable && delete && sel != tree.root() {
+    if editable && delete && can_delete(tree, sel) {
         actions.push(Action::AskDelete(sel));
     }
 }

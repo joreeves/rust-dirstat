@@ -21,6 +21,8 @@ pub(crate) struct View {
     pub tree_min_width: f32,
     /// The tree is still being scanned, so nothing in it can be deleted or rescanned yet.
     pub scanning: bool,
+    /// Whether the keyboard works in the tree. (Not while a dialog is open.)
+    pub keys: bool,
 }
 
 impl View {
@@ -35,6 +37,7 @@ impl View {
             highlight_ext: None,
             tree_min_width: tree_view::MIN_WIDTH,
             scanning: false,
+            keys: true,
         }
     }
 

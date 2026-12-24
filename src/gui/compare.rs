@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, RichText};
 
 use super::actions::Action;
+use super::task::Task;
 use super::view::View;
 use super::{App, diff_view};
 use crate::diff::{self, Diff, Side};
@@ -35,31 +36,91 @@ pub(super) struct CompareJob {
     pub(super) started: Instant,
 }
 
-/// The fields of the Compare dialog.
+/// The Compare dialog.
 pub(super) struct CompareDialog {
     pub(super) left: String,
     pub(super) right: String,
+    pub(super) check: Check,
+}
+
+/// Whether two locations can be compared, or why not.
+type Verdict = Result<(), &'static str>;
+
+/// Finding out whether the locations in the dialog can be compared. That asks the disk, or a
+/// server that can take seconds to say that it doesn't know a name typed halfway. So it is done
+/// on a thread, once for each text.
+pub(super) struct Check {
+    /// The two texts that the rest is about, and since when they are in the dialog.
+    of: [String; 2],
+    since: Instant,
+    pub(super) task: Option<Task<Verdict>>,
+    /// The latest answer. It counts until there is a newer one.
+    verdict: Option<Verdict>,
+    /// Whether to ask (again).
+    ask: bool,
+}
+
+/// How long the text has to stay the same before it is checked, so that not every letter is.
+const TYPING_PAUSE: Duration = Duration::from_millis(250);
+
+impl Check {
+    fn new(of: [String; 2]) -> Self {
+        Self { of, since: Instant::now(), task: None, verdict: None, ask: true }
+    }
 }
 
 impl CompareDialog {
-    /// The two locations, or why they can't be compared yet.
-    fn paths(&self) -> Result<[PathBuf; 2], &'static str> {
-        let (left, right) = (self.left.trim(), self.right.trim());
-        if left.is_empty() || right.is_empty() {
+    fn new(left: String, right: String) -> Self {
+        let check = Check::new([left.clone(), right.clone()]);
+        Self { left, right, check }
+    }
+
+    /// The two locations, or why they can't be compared (yet). Never waits for the answer.
+    fn paths(&mut self, ctx: &egui::Context) -> Result<[PathBuf; 2], &'static str> {
+        if self.check.of != [&*self.left, &*self.right] {
+            self.check = Check::new([self.left.clone(), self.right.clone()]);
+        }
+        // Back from another program, where a missing folder may have been made.
+        self.check.ask |= ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true)));
+        let paths = [&self.left, &self.right].map(|text| PathBuf::from(text.trim()));
+        if paths.iter().any(|path| path.as_os_str().is_empty()) {
             return Err("Choose a drive or folder for both sides.");
         }
-        if !Path::new(left).is_dir() {
-            return Err("The left location isn't a drive or folder.");
+        let check = &mut self.check;
+        if let Some(result) = check.task.as_ref().and_then(Task::poll) {
+            check.task = None;
+            check.verdict = Some(result.unwrap_or(Err("Could not check the locations.")));
         }
-        if !Path::new(right).is_dir() {
-            return Err("The right location isn't a drive or folder.");
+        if check.ask && check.task.is_none() {
+            let typed = check.since.elapsed();
+            if typed < TYPING_PAUSE {
+                ctx.request_repaint_after(TYPING_PAUSE - typed);
+            } else {
+                check.ask = false;
+                let paths = paths.clone();
+                match Task::spawn("check-locations", ctx, move || comparable(&paths)) {
+                    Ok(task) => check.task = Some(task),
+                    Err(_) => check.verdict = Some(Err("Could not check the locations.")),
+                }
+            }
         }
-        let (l, r) = (scan::normalize_root(Path::new(left)), scan::normalize_root(Path::new(right)));
-        if l == r || (IGNORES_CASE && l.to_string_lossy().to_lowercase() == r.to_string_lossy().to_lowercase()) {
-            return Err("Choose two different locations.");
-        }
-        Ok([PathBuf::from(left), PathBuf::from(right)])
+        check.verdict.unwrap_or(Err("Checking the locations…")).map(|()| paths)
     }
+}
+
+/// Whether `left` and `right` can be compared.
+fn comparable([left, right]: &[PathBuf; 2]) -> Verdict {
+    if !left.is_dir() {
+        return Err("The left location isn't a drive or folder.");
+    }
+    if !right.is_dir() {
+        return Err("The right location isn't a drive or folder.");
+    }
+    let (l, r) = (scan::normalize_root(left), scan::normalize_root(right));
+    if l == r || (IGNORES_CASE && l.to_string_lossy().to_lowercase() == r.to_string_lossy().to_lowercase()) {
+        return Err("Choose two different locations.");
+    }
+    Ok(())
 }
 
 impl App {
@@ -146,7 +207,7 @@ impl App {
             let right = left.filter(|l| drives.contains(l)).and_then(|l| drives.iter().find(|&&d| d != l));
             (left.map(|p| text(p)).unwrap_or_default(), right.map(|p| text(p)).unwrap_or_default())
         };
-        self.compare_dialog = Some(CompareDialog { left, right });
+        self.compare_dialog = Some(CompareDialog::new(left, right));
     }
 
     pub(super) fn compare_dialog(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -185,7 +246,7 @@ impl App {
                 }
             });
             ui.add_space(10.0);
-            let paths = dialog.paths();
+            let paths = dialog.paths(ctx);
             // The line stays (empty) once both locations are fine, so the buttons don't move.
             ui.label(RichText::new(paths.as_ref().err().copied().unwrap_or_default()).weak());
             ui.add_space(4.0);

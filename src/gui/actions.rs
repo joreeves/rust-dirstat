@@ -57,14 +57,18 @@ pub enum Action {
     CopyPathIn(NodeId, Side),
 }
 
+/// Whether `id` can be moved to the trash: it is a file or folder with a path, and neither what
+/// was scanned nor a whole drive (which is what the children of a multi-drive view are).
+pub fn can_delete(tree: &Tree, id: NodeId) -> bool {
+    id != tree.root() && !tree.node(id).is_synthetic() && tree.path_of(id).is_some_and(|p| p.parent().is_some())
+}
+
 /// Items of the right-click menu for a node (used by the tree table and the treemap). While
 /// the tree is still `scanning`, nothing in it can be rescanned or deleted.
 pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, actions: &mut Vec<Action>) {
     let node = tree.node(id);
-    let path = tree.path_of(id).filter(|_| !node.is_synthetic());
-    let has_path = path.is_some();
-    // Never offer to delete a drive root (the children of a multi-drive view).
-    let deletable = path.as_ref().is_some_and(|p| p.parent().is_some()) && id != tree.root() && !scanning;
+    let has_path = !node.is_synthetic() && tree.path_of(id).is_some();
+    let deletable = can_delete(tree, id) && !scanning;
     let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
         if ui.add_enabled(enabled, Button::new(label)).clicked() {
             actions.push(action);

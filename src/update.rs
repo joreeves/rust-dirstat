@@ -19,6 +19,9 @@ pub const REPO: &str = "joreeves/rust-dirstat";
 /// Set this environment variable (to anything but `0`) to stop the window from checking at
 /// startup.
 pub const OPT_OUT_ENV: &str = "DIRSTAT_NO_UPDATE_CHECK";
+/// What the installer registers this app as: `AppId` in `installer/rust-dirstat.iss`, plus the
+/// ending that Inno Setup adds.
+const INSTALLED_AS: &str = "{DB059964-EBA6-4B8E-8030-F47D5D9EDF5B}_is1";
 /// How the release workflow names the installer: `rust-dirstat-vX.Y.Z-windows-x64-setup.exe`.
 const INSTALLER_SUFFIX: &str = "-windows-x64-setup.exe";
 
@@ -130,15 +133,37 @@ pub fn disabled() -> bool {
     std::env::var_os(OPT_OUT_ENV).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// True when this executable was put there by the installer, which can then upgrade it in place.
-/// (Portable copies from the zip are updated by hand.)
-pub fn installed_copy() -> bool {
-    std::env::current_exe().ok().and_then(|exe| exe.parent().map(is_install_dir)).unwrap_or(false)
+/// How this copy got where it is, which decides whether the installer can upgrade it in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    /// By the installer, for this account or for all users: it can.
+    Yes,
+    /// By the installer, but for another account. That's how it looks after "Restart as
+    /// administrator" with somebody else's password. The installer upgrades the copy of the
+    /// account it runs as, so here it would install a second one.
+    ForAnotherAccount,
+    /// By hand, from the zip or tar.gz.
+    No,
 }
 
-/// The installer keeps its uninstaller next to the executable.
-fn is_install_dir(dir: &Path) -> bool {
-    dir.join("unins000.exe").is_file()
+/// How this copy was installed.
+pub fn installed() -> Installed {
+    match std::env::current_exe() {
+        Ok(exe) => exe.parent().map_or(Installed::No, |dir| installed_in(dir, &crate::platform::install_dirs(INSTALLED_AS))),
+        Err(_) => Installed::No,
+    }
+}
+
+/// How a copy in `dir` was installed, when `registered` are the folders where the installer
+/// would upgrade one.
+fn installed_in(dir: &Path, registered: &[PathBuf]) -> Installed {
+    // The installer keeps its uninstaller next to the executable.
+    if !dir.join("unins000.exe").is_file() {
+        return Installed::No;
+    }
+    // The same folder can be written in several ways (`C:\PROGRA~1`).
+    let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    if registered.iter().any(|r| same(r, dir)) { Installed::Yes } else { Installed::ForAnotherAccount }
 }
 
 /// Downloads `asset` to a folder in the temp directory, storing the bytes received so far in
@@ -277,13 +302,26 @@ mod tests {
     }
 
     #[test]
+    fn the_installer_registers_the_app_under_this_id() {
+        let script = include_str!("../installer/rust-dirstat.iss");
+        // (The script writes an opening brace twice.)
+        assert!(script.contains(&format!("\nAppId={{{}", INSTALLED_AS.strip_suffix("_is1").unwrap())));
+    }
+
+    #[test]
     fn an_install_folder_has_the_uninstaller() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(!is_install_dir(dir.path()));
+        let registered = [dir.path().to_path_buf()];
+        assert_eq!(installed_in(dir.path(), &registered), Installed::No);
         fs::write(dir.path().join("unins000.exe"), b"MZ").unwrap();
-        assert!(is_install_dir(dir.path()));
+        assert_eq!(installed_in(dir.path(), &registered), Installed::Yes);
+        // The installer writes the folder with a separator at the end.
+        assert_eq!(installed_in(dir.path(), &[dir.path().join("")]), Installed::Yes);
+        // An installer run by this account wouldn't find this copy, but install another one.
+        assert_eq!(installed_in(dir.path(), &[]), Installed::ForAnotherAccount);
+        assert_eq!(installed_in(dir.path(), &[std::env::temp_dir()]), Installed::ForAnotherAccount);
         // Running from target\ in a checkout is not an installed copy.
-        assert!(!installed_copy());
+        assert_eq!(installed(), Installed::No);
     }
 
     #[test]

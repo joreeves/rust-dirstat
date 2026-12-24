@@ -9,6 +9,7 @@ mod ext_view;
 mod jobs;
 mod scan_job;
 mod screens;
+mod task;
 #[cfg(test)]
 mod tests;
 mod toolbar;
@@ -29,14 +30,15 @@ use self::actions::Action;
 use self::compare::{CompareDialog, CompareJob, Compared};
 use self::dialogs::{OpenDialog, Purpose};
 use self::jobs::JobResult;
-use self::scan_job::{Loaded, ScanJob};
+use self::scan_job::{GROW_BUDGET, HIDDEN_GROW_BUDGET, Loaded, ScanJob};
+use self::task::Task;
 use self::treemap_view::{Source, TreemapView};
 use self::updates::UpdateJob;
 use self::view::{View, apply_view_action};
 use crate::model::{NodeId, Tree};
 use crate::platform::{self, DriveInfo};
 use crate::scan::Method;
-use crate::update;
+use crate::update::{self, Installed};
 
 /// Opens the main window. If `initial` is not empty, scanning starts right away (several
 /// locations are combined into one view). With `compare`, the two `initial` locations are
@@ -175,6 +177,8 @@ pub struct App {
     method: Method,
     elevated: bool,
     drives: Vec<DriveInfo>,
+    /// Finding out which drives there are, and how full.
+    drives_task: Option<Task<Vec<DriveInfo>>>,
     /// Drives ticked for a multi-drive scan.
     selected_drives: BTreeSet<PathBuf>,
     scan: Option<ScanJob>,
@@ -201,8 +205,8 @@ pub struct App {
     /// A newer release, once the background update check has found one.
     update: Option<update::Release>,
     update_rx: Option<Receiver<update::Release>>,
-    /// Whether this copy came from the installer, so an update can upgrade it in place.
-    installed: bool,
+    /// Whether an update can upgrade this copy in place.
+    installed: Installed,
     /// Downloading the update's installer.
     updating: Option<UpdateJob>,
     /// Why the last update attempt failed.
@@ -216,7 +220,8 @@ impl App {
         let mut app = Self {
             method,
             elevated: platform::is_elevated(),
-            drives: platform::drives(),
+            drives: Vec::new(),
+            drives_task: None,
             selected_drives: BTreeSet::new(),
             scan: None,
             loaded: None,
@@ -235,10 +240,11 @@ impl App {
             message: None,
             update: None,
             update_rx: None,
-            installed: update::installed_copy(),
+            installed: update::installed(),
             updating: None,
             update_error: None,
         };
+        app.refresh_drives(&cc.egui_ctx);
         if !initial.is_empty() {
             app.start_scan(initial, &cc.egui_ctx);
         }
@@ -277,16 +283,55 @@ impl App {
         }
     }
 
-    /// Takes in what the background threads have to say. Called before each frame.
+    /// Reads the list of drives again, in the background: a disk that has to spin up first can
+    /// take seconds.
+    fn refresh_drives(&mut self, ctx: &egui::Context) {
+        if self.drives_task.is_none() {
+            self.drives_task = Task::spawn("drives", ctx, platform::drives).ok();
+        }
+    }
+
+    /// Takes in the list of drives once it is there.
+    fn poll_drives(&mut self) {
+        let Some(result) = self.drives_task.as_ref().and_then(Task::poll) else { return };
+        self.drives_task = None;
+        if let Ok(drives) = result {
+            self.selected_drives.retain(|root| drives.iter().any(|d| d.root == *root));
+            self.drives = drives;
+        }
+    }
+
+    /// Takes in what the background threads have to say. Called before each frame, and also
+    /// while the window is minimized and there are no frames.
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_updates(ctx);
-        self.poll_scan();
+        self.poll_drives();
+        // There is far more time for the scan when nothing has to be drawn, but also far less
+        // often a chance to use it.
+        let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
+        self.poll_scan(if hidden { HIDDEN_GROW_BUDGET } else { GROW_BUDGET });
         self.poll_compare();
         self.poll_jobs();
         self.poll_dialog(ctx);
         if let Some((_, id)) = self.rescan_waiting.take().filter(|&(epoch, _)| epoch == self.epoch) {
             self.start_rescan(id, ctx);
         }
+    }
+
+    /// Asks for the next call of [`Self::poll`] when something is going on that needs one.
+    fn keep_going(&self, ctx: &egui::Context) {
+        if self.busy() {
+            // About 60 fps for the spinner, the counters and the growing tree (frames aren't
+            // paced by vsync).
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.jobs_running > 0 || self.rescan_waiting.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// A dialog is open, which has the keyboard to itself.
+    fn dialog_open(&self) -> bool {
+        self.confirm_delete.is_some() || self.compare_dialog.is_some() || self.dialog.is_some()
     }
 
     fn node_path(&self, id: NodeId) -> Option<PathBuf> {
@@ -407,9 +452,17 @@ impl eframe::App for App {
         scroll_wheel_immediately(&mut raw_input.events, speed);
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.keep_going(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
+        // Back from another program: a drive may have been plugged in, or have less room.
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.refresh_drives(&ctx);
+        }
         if self.dialog.is_some() {
             ui.disable();
         }
@@ -421,11 +474,7 @@ impl eframe::App for App {
         });
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, &mut actions));
 
-        if self.busy() {
-            // About 60 fps for the spinner, the counters and the growing tree (frames aren't
-            // paced by vsync).
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
+        let keys = !self.dialog_open();
         // A scan's tree is shown as soon as there is something in it. Until then (and all
         // through an MFT scan, which has nothing to show before it is done) there's only progress.
         let nothing_yet = self.loaded.as_ref().is_none_or(|l| l.tree.node(l.tree.root()).children.is_empty());
@@ -438,12 +487,14 @@ impl eframe::App for App {
                 egui::Panel::top("scan-progress").show(ui, |ui| screens::scan_strip(ui, job, &mut actions));
             }
             let tree = loaded.tree.clone();
+            loaded.view.keys = keys;
             let mut panels = Panels { view: &mut loaded.view, actions: &mut actions };
             panels.treemap(ui, &Source::Scan(tree.clone()), &mut self.treemap);
             panels.side(ui, "types", |ui, view, actions| ext_view::show(ui, &tree, view, actions));
             panels.table(ui, |ui, view, actions| tree_view::show(ui, &tree, view, actions));
         } else if let Some(c) = &mut self.compared {
             let (diff, show_identical) = (c.diff.clone(), c.show_identical);
+            c.view.keys = keys;
             let mut panels = Panels { view: &mut c.view, actions: &mut actions };
             panels.treemap(ui, &Source::Diff(diff.clone()), &mut self.treemap);
             panels.side(ui, "diff-summary", |ui, view, actions| {
@@ -461,8 +512,6 @@ impl eframe::App for App {
         for action in actions {
             self.apply(action, &ctx);
         }
-        if self.jobs_running > 0 || self.rescan_waiting.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
+        self.keep_going(&ctx);
     }
 }

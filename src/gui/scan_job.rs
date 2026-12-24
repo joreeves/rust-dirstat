@@ -15,7 +15,9 @@ use crate::scan::{self, Assembly, Cancelled, Progress};
 use crate::util::{format_count, format_size};
 
 /// Longest the window spends per frame adding what a running scan has found to the tree.
-const GROW_BUDGET: Duration = Duration::from_millis(8);
+pub(super) const GROW_BUDGET: Duration = Duration::from_millis(8);
+/// The same while the window is minimized. It then only gets a turn about every 100 ms.
+pub(super) const HIDDEN_GROW_BUDGET: Duration = Duration::from_millis(80);
 /// While a scan runs, the treemap is redrawn at most this often. The thread that draws it
 /// reads the tree, which can't grow meanwhile, so slow drawing makes it rarer still.
 const LIVE_TREEMAP_INTERVAL: Duration = Duration::from_millis(400);
@@ -150,7 +152,8 @@ impl App {
 
     /// Adds what the running scan has found since the last frame to the tree on screen. Once
     /// the scan has ended, completes the tree, or takes it away again if the scan failed.
-    pub(super) fn poll_scan(&mut self) {
+    /// Spends about `budget` on it.
+    pub(super) fn poll_scan(&mut self, budget: Duration) {
         let Some(job) = &mut self.scan else { return };
         let Some(loaded) = &mut self.loaded else {
             self.scan = None;
@@ -185,7 +188,7 @@ impl App {
                 // Then leave the tree free to grow for three times as long as that took.
                 job.redraw_treemap_at = now + (now.duration_since(since) * 3).max(LIVE_TREEMAP_INTERVAL);
             }
-            let deadline = now + GROW_BUDGET;
+            let deadline = now + budget;
             let mut grew = false;
             while outcome.is_none() {
                 match job.rx.try_recv() {

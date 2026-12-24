@@ -27,8 +27,8 @@ pub struct DriveInfo {
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
@@ -44,6 +44,7 @@ mod imp {
         FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
         STD_OUTPUT_HANDLE, SetStdHandle,
     };
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -119,6 +120,24 @@ mod imp {
         // SAFETY: `token` was opened above and is closed exactly once.
         unsafe { CloseHandle(token) };
         ok != 0 && elevation.TokenIsElevated != 0
+    }
+
+    pub fn install_dirs(app: &str) -> Vec<PathBuf> {
+        let key = wide(format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{app}"));
+        let value = wide("InstallLocation");
+        [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .filter_map(|hive| {
+                let mut dir = [0u16; 1024];
+                let mut bytes = size_of_val(&dir) as u32;
+                // SAFETY: the strings are NUL-terminated; `bytes` is the size of the buffer.
+                let status = unsafe {
+                    RegGetValueW(hive, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, null_mut(), dir.as_mut_ptr().cast(), &mut bytes)
+                };
+                let len = dir.iter().position(|&c| c == 0)?;
+                (status == 0 && len > 0).then(|| PathBuf::from(OsString::from_wide(&dir[..len])))
+            })
+            .collect()
     }
 
     pub fn relaunch_elevated(args: &[String]) -> bool {
@@ -234,7 +253,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use std::io;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
     #[cfg(target_os = "linux")]
@@ -247,6 +266,9 @@ mod imp {
     }
     pub fn file_id(_path: &Path) -> Option<(u32, u64)> {
         None
+    }
+    pub fn install_dirs(_app: &str) -> Vec<PathBuf> {
+        Vec::new()
     }
     pub fn relaunch_elevated(_args: &[String]) -> bool {
         false
@@ -285,7 +307,8 @@ mod imp {
 }
 
 pub use imp::{
-    detach_console_if_owned, drives, file_id, filesystem_name, is_elevated, mount_points, open_path, relaunch_elevated,
+    detach_console_if_owned, drives, file_id, filesystem_name, install_dirs, is_elevated, mount_points, open_path,
+    relaunch_elevated,
 };
 
 /// Starts `command` and leaves it running, without handing it this process's standard input,

@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 use dirstat::cli::{DiffReportOptions, ReportOptions, print_diff_report, print_report};
 use dirstat::scan::{self, Cancelled, Method, Progress};
+use dirstat::update::Installed;
 use dirstat::util::{format_count, format_size};
 use dirstat::{diff, export, gui, platform, update};
 
@@ -142,7 +143,7 @@ fn check_update() -> ExitCode {
     match update::check() {
         Ok(update::Outcome::Available(r)) => {
             println!("{} {} is available (you have {current}).", dirstat::APP_NAME, r.version);
-            if r.installer.is_some() && update::installed_copy() {
+            if r.installer.is_some() && update::installed() == Installed::Yes {
                 println!("Run `{} update` to install it, or see {}", dirstat::APP_NAME, r.url);
             } else {
                 println!("Download it from {}", r.url);
@@ -182,13 +183,18 @@ fn install_update() -> ExitCode {
         }
     };
     let installer = match &release.installer {
-        Some(installer) if update::installed_copy() => installer,
+        Some(installer) if update::installed() == Installed::Yes => installer,
         _ => {
             println!("{name} {} is available (you have {current}).", release.version);
-            if cfg!(windows) {
-                println!("This copy wasn't installed with the installer: download the new version from {}", release.url);
-            } else {
-                println!("Download it from {}", release.url);
+            match update::installed() {
+                Installed::Yes => println!("It has no installer: download it from {}", release.url),
+                Installed::ForAnotherAccount => {
+                    println!("This copy was installed by another account: run `{name} update` from there, or download it from {}", release.url);
+                }
+                Installed::No if cfg!(windows) => {
+                    println!("This copy wasn't installed with the installer: download the new version from {}", release.url);
+                }
+                Installed::No => println!("Download it from {}", release.url),
             }
             return ExitCode::FAILURE;
         }

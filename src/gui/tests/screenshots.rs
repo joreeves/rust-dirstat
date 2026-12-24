@@ -188,6 +188,7 @@ fn harness() -> Harness<'static, App> {
             App::new(cc, Vec::new(), Method::Auto)
         });
     let app = h.state_mut();
+    app.drives_task = None;
     app.drives = demo_drives();
     app.elevated = true;
     h.run_steps(3);
