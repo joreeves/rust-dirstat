@@ -6,6 +6,11 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `rust-dirstat diff` lists file differences of the same size in the order of the results, as
+  `rust-dirstat scan` does with its largest files.
+
 ## [0.6.6] - 2026-12-24
 
 ### Fixed

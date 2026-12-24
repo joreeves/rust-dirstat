@@ -211,7 +211,11 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/scan/assemble.rs` | Builds the tree from what a running scan reports, placing several drives side by side, or fills one folder of a tree that is read again. The window uses it to show a scan while it runs |
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into the tree. |
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |
-| `src/gui/` | eframe app; the treemap is rendered on a background thread and uploaded as a texture. `columns.rs` sizes the tables' columns and moves the lines between them |
+| `src/gui/` | eframe app. `mod.rs` holds its state and puts each frame together |
+| `src/gui/scan_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs` | What runs in the background: scans, comparisons, deletes and exports, and updating the app |
+| `src/gui/toolbar.rs`, `screens.rs` | The toolbar and status bar; the welcome and progress screens |
+| `src/gui/tree_view.rs`, `ext_view.rs`, `diff_view.rs`, `columns.rs` | The tables: the tree, the file types and a comparison. `columns.rs` sizes their columns and moves the lines between them |
+| `src/gui/treemap_view.rs` | The treemap panel, which is rendered on a background thread and uploaded as a texture |
 | `src/diff.rs` | Comparing two scans: matches the trees by path into one tree sized by the bytes that differ, with per-item left/right sizes and status |
 | `src/export.rs`, `src/cli.rs` | CSV/JSON writers and the text reports |
 | `src/update.rs` | Update check against the latest GitHub release; downloads and starts its installer |

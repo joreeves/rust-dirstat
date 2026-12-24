@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::model::{NodeId, ScanInfo, Tree, flags};
 use crate::scan::{self, Cancelled, Method, Progress};
+use crate::util::{format_count, format_size};
 
 /// One of the two compared locations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -321,6 +322,25 @@ impl Diff {
         self.entry(self.tree.root()).changes
     }
 
+    /// Which side is larger, and by how much.
+    pub fn net_text(&self) -> String {
+        let (l, r) = (self.left.size, self.right.size);
+        match r.cmp(&l) {
+            Ordering::Greater => format!("Right is {} larger", format_size(r - l)),
+            Ordering::Less => format!("Right is {} smaller", format_size(l - r)),
+            Ordering::Equal => "Both have the same total size".to_owned(),
+        }
+    }
+
+    /// How `id` differs or, for a folder on both sides, how many differences it holds.
+    pub fn status_text(&self, id: NodeId) -> String {
+        let e = self.entry(id);
+        match e.status {
+            Status::LargerLeft | Status::LargerRight | Status::Changed if self.tree.node(id).is_dir() => count_text(e.changes),
+            status => status.label().to_owned(),
+        }
+    }
+
     /// The status that colors a treemap tile for `id`: its own for a file, otherwise that of
     /// the largest difference inside it.
     pub fn color_status(&self, id: NodeId) -> Status {
@@ -349,9 +369,16 @@ impl Diff {
     }
 }
 
+/// "1 difference" or "1,234 differences".
+pub fn count_text(differences: u32) -> String {
+    match differences {
+        1 => "1 difference".to_owned(),
+        n => format!("{} differences", format_count(u64::from(n))),
+    }
+}
+
 /// Signed size difference from left to right, e.g. `+1.50 GiB`, `-20 KiB` or `0 B`.
 pub fn format_delta(left: u64, right: u64) -> String {
-    use crate::util::format_size;
     match right.cmp(&left) {
         Ordering::Greater => format!("+{}", format_size(right - left)),
         Ordering::Less => format!("-{}", format_size(left - right)),
@@ -361,7 +388,7 @@ pub fn format_delta(left: u64, right: u64) -> String {
 
 /// Scans both locations at the same time. If one side fails, the other is cancelled and that
 /// failure is returned.
-pub fn scan_both(paths: [&Path; 2], method: Method, progress: [&Progress; 2]) -> anyhow::Result<[Tree; 2]> {
+fn scan_both(paths: [&Path; 2], method: Method, progress: [&Progress; 2]) -> anyhow::Result<[Tree; 2]> {
     let results = std::thread::scope(|s| {
         let jobs = [0, 1].map(|i| {
             std::thread::Builder::new()
@@ -391,10 +418,12 @@ pub fn scan_both(paths: [&Path; 2], method: Method, progress: [&Progress; 2]) ->
     }
 }
 
-/// Scans both locations and compares them.
-pub fn compare(paths: [&Path; 2], method: Method, progress: [&Progress; 2]) -> anyhow::Result<Diff> {
+/// Scans both locations and compares them. Calls `matching` in between: when both have been
+/// scanned and are about to be matched.
+pub fn compare(paths: [&Path; 2], method: Method, progress: [&Progress; 2], matching: impl FnOnce()) -> anyhow::Result<Diff> {
     let start = Instant::now();
     let [left, right] = scan_both(paths, method, progress)?;
+    matching();
     let mut diff = Diff::new(&left, &right);
     diff.elapsed = start.elapsed();
     Ok(diff)
@@ -566,13 +595,15 @@ mod tests {
         std::fs::write(b.path().join("same.txt"), b"HELLO").unwrap();
         std::fs::write(b.path().join("extra.bin"), vec![0u8; 1000]).unwrap();
         let p = [Progress::new(), Progress::new()];
-        let d = compare([a.path(), b.path()], Method::Walk, [&p[0], &p[1]]).unwrap();
+        let mut matched = false;
+        let d = compare([a.path(), b.path()], Method::Walk, [&p[0], &p[1]], || matched = true).unwrap();
+        assert!(matched);
         assert_eq!(d.changes(), 1);
         assert_eq!(d.totals[Status::OnlyRight.index()], Total { items: 1, bytes: 1000 });
         assert_eq!(d.totals[Status::Same.index()].items, 1);
 
         let missing = a.path().join("missing");
-        let err = compare([missing.as_path(), b.path()], Method::Walk, [&p[0], &p[1]]).unwrap_err();
+        let err = compare([missing.as_path(), b.path()], Method::Walk, [&p[0], &p[1]], || panic!("nothing to match")).unwrap_err();
         assert!(!err.is::<Cancelled>());
         assert!(format!("{err:#}").contains("missing"), "{err:#}");
     }

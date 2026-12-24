@@ -1,21 +1,16 @@
 //! The comparison view: the table of differences, the summary panel, and the treemap tooltip
 //! and right-click menu for a comparison.
 
-use eframe::egui::{self, Align, Button, Color32, Layout, RichText, Sense};
-use egui_extras::TableBuilder;
+use eframe::egui::{self, Button, Color32, RichText, Sense};
 
 use super::View;
 use super::actions::Action;
 use super::columns::Columns;
-use super::tree_view::{expander, handle_keys, icon, right};
+use super::tree_view::{CHROME_WIDTH, NAME_MIN_WIDTH, expander, handle_keys, icon, node_table, right, row_height};
 use crate::diff::{Diff, Side, Status, format_delta};
 use crate::model::NodeId;
 use crate::util::{format_count, format_size};
 
-/// Narrowest width of the Name column.
-const NAME_MIN_WIDTH: f32 = 140.0;
-/// Room for column spacing, the scroll bar and panel margins.
-const CHROME_WIDTH: f32 = 48.0;
 /// The default and the narrowest width of the columns after Name: Left, Right, Difference and
 /// Status.
 const COLUMNS: [(f32, f32); 4] = [(85.0, 60.0), (85.0, 60.0), (90.0, 60.0), (150.0, 80.0)];
@@ -36,19 +31,6 @@ fn side_size(diff: &Diff, id: NodeId, side: Side) -> String {
     if e.on(side) { format_size(e.size(side)) } else { "—".to_owned() }
 }
 
-/// What the Status column says: how the item differs, or for a folder on both sides, how many
-/// differences it holds.
-fn status_text(diff: &Diff, id: NodeId) -> String {
-    let e = diff.entry(id);
-    match e.status {
-        Status::LargerLeft | Status::LargerRight | Status::Changed if diff.tree.node(id).is_dir() => match e.changes {
-            1 => "1 difference".to_owned(),
-            n => format!("{} differences", format_count(u64::from(n))),
-        },
-        status => status.label().to_owned(),
-    }
-}
-
 /// The comparison as a tree table: left and right sizes, the difference and the status.
 pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bool, actions: &mut Vec<Action>) {
     let tree = &diff.tree;
@@ -56,25 +38,9 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
         view.rebuild_rows_where(tree, |id| show_identical || diff.entry(id).changes > 0);
     }
     handle_keys(ui, tree, view, actions, false);
-    let scroll_row = if std::mem::take(&mut view.scroll_to_selected) {
-        view.selected.and_then(|s| view.rows.iter().position(|&(id, _)| id == s))
-    } else {
-        None
-    };
-    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 4.0;
+    let row_height = row_height(ui);
     let columns = Columns::new(ui, "diff", NAME_MIN_WIDTH, &COLUMNS);
-    let mut table = columns.add_to(
-        TableBuilder::new(ui)
-            .id_salt("diff")
-            .striped(true)
-            .animate_scrolling(false)
-            .sense(Sense::click())
-            .cell_layout(Layout::left_to_right(Align::Center)),
-    );
-    if let Some(row) = scroll_row {
-        table = table.scroll_to_row(row, None);
-    }
-    table
+    node_table(ui, "diff", &columns, view)
         .header(22.0, |mut header| {
             header.col(|ui| {
                 ui.strong("Name");
@@ -130,7 +96,7 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
                 });
                 row.col(|ui| {
                     swatch(ui, e.status);
-                    let text = RichText::new(status_text(diff, id));
+                    let text = RichText::new(diff.status_text(id));
                     let label = ui.label(if same { text.weak() } else { text });
                     if n.is_dir() && e.status != Status::Same {
                         label.on_hover_text(e.status.label());
@@ -168,12 +134,7 @@ pub fn summary(ui: &mut egui::Ui, diff: &Diff, view: &View, show_identical: bool
         ui.label(format!("{} in {} files, {} folders", format_size(loc.size), format_count(loc.files), format_count(loc.dirs)));
         ui.add_space(4.0);
     }
-    let (l, r) = (diff.left.size, diff.right.size);
-    ui.label(match r.cmp(&l) {
-        std::cmp::Ordering::Greater => format!("Right is {} larger", format_size(r - l)),
-        std::cmp::Ordering::Less => format!("Right is {} smaller", format_size(l - r)),
-        std::cmp::Ordering::Equal => "Both have the same total size".to_owned(),
-    });
+    ui.label(diff.net_text());
     ui.add_space(8.0);
 
     egui::Grid::new("diff-totals").num_columns(3).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
@@ -248,6 +209,6 @@ pub fn tooltip(ui: &mut egui::Ui, diff: &Diff, id: NodeId) {
         ui.label(format!("{} ({})", e.status.label(), format_delta(e.left, e.right)));
     });
     if n.is_dir() && e.changes > 0 {
-        ui.label(format!("{}: {} differ", status_text(diff, id), format_size(n.size)));
+        ui.label(format!("{}: {} differ", diff.status_text(id), format_size(n.size)));
     }
 }

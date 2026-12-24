@@ -321,7 +321,7 @@ fn run_diff(args: DiffArgs) -> anyhow::Result<()> {
         format!("{} files, {}", format_count(p.files.load(Ordering::Relaxed)), format_size(p.bytes.load(Ordering::Relaxed)))
     };
     let status = || format!("Left: {}   Right: {}", side(&left), side(&right));
-    let diff = with_progress(args.quiet, status, || diff::compare([&args.left, &args.right], args.method, [&left, &right]))?;
+    let diff = with_progress(args.quiet, status, || diff::compare([&args.left, &args.right], args.method, [&left, &right], || {}))?;
 
     let mut out = std::io::stdout().lock();
     let opts = DiffReportOptions { top: args.top, depth: args.depth, files: args.files };
