@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-24
+
 ### Changed
 
 - Scan results take up less memory. A scan of 1.9 million files and folders now needs 126 MB at
@@ -210,7 +212,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.7...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.8...HEAD
+[0.6.8]: https://github.com/joreeves/rust-dirstat/compare/v0.6.7...v0.6.8
 [0.6.7]: https://github.com/joreeves/rust-dirstat/compare/v0.6.6...v0.6.7
 [0.6.6]: https://github.com/joreeves/rust-dirstat/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/joreeves/rust-dirstat/compare/v0.6.4...v0.6.5
