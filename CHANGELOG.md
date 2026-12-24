@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-24
+
 ### Fixed
 
 - The window no longer freezes for a moment when a delete finishes, when you rescan a folder, or
@@ -196,7 +198,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.5...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.6.6...HEAD
+[0.6.6]: https://github.com/joreeves/rust-dirstat/compare/v0.6.5...v0.6.6
 [0.6.5]: https://github.com/joreeves/rust-dirstat/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/joreeves/rust-dirstat/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/joreeves/rust-dirstat/compare/v0.6.2...v0.6.3
