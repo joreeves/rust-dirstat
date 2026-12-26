@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-26
+
 ### Fixed
 
 - A delete or an export that stops unexpectedly is reported, and no longer keeps folders from being
@@ -263,7 +265,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/joreeves/rust-dirstat/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/joreeves/rust-dirstat/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/joreeves/rust-dirstat/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/joreeves/rust-dirstat/compare/v0.6.8...v0.7.0
