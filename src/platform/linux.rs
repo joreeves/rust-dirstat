@@ -40,6 +40,13 @@ impl Mount {
     fn is_local_disk(&self) -> bool {
         (self.source.starts_with("/dev/") && !["squashfs", "devtmpfs"].contains(&self.filesystem.as_str())) || self.filesystem == "zfs"
     }
+
+    /// Whether the files are on another computer, or come from a program that may get them from
+    /// one (`fuse.sshfs`; disks that are read by a program, like NTFS ones, are `fuseblk`).
+    fn is_network(&self) -> bool {
+        ["nfs", "nfs4", "cifs", "smb3", "9p", "ceph", "afs"].contains(&self.filesystem.as_str())
+            || self.filesystem.starts_with("fuse.")
+    }
 }
 
 /// Undoes the escapes for the characters that would break up a line, e.g. `\040` for a space.
@@ -72,6 +79,17 @@ fn mounts() -> Vec<Mount> {
 /// network shares, or not files on a disk at all (`/proc`, `/sys`).
 pub fn mount_points() -> HashSet<PathBuf> {
     mounts().into_iter().map(|m| m.target).collect()
+}
+
+/// The mount that holds the file or folder at `path`, which has to be a complete path without links.
+fn mount_of<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+    // Of several mounts in one place, only the last can be seen; `max_by_key` returns that one.
+    mounts.iter().filter(|m| path.starts_with(&m.target)).max_by_key(|m| m.target.components().count())
+}
+
+/// Whether `path` is on another computer, so that every look at it has to wait for an answer.
+pub fn is_on_network(path: &Path) -> bool {
+    mount_of(&mounts(), path).is_some_and(Mount::is_network)
 }
 
 /// The mounts to offer as drives: `/` and the other local disks, each filesystem once.
@@ -173,6 +191,30 @@ mod tests {
 502 500 8:2 /var/lib/docker/containers/abc/hosts /etc/hosts rw - ext4 /dev/sda2 rw
 ";
         assert_eq!(targets(container), ["/"]);
+    }
+
+    #[test]
+    fn tells_what_is_on_another_computer() {
+        let mounts = parse_mounts(
+            b"\
+28 1 8:2 / / rw - ext4 /dev/sda2 rw
+32 28 8:17 / /data rw - fuseblk /dev/sdb1 rw
+33 28 0:50 / /mnt/nas rw - nfs4 nas:/export rw
+34 33 8:33 / /mnt/nas/local rw - xfs /dev/sdc1 rw
+35 28 0:51 / /home/me/server rw - fuse.sshfs me@server:/ rw
+36 28 0:52 / /mnt/c rw - 9p C:\\134 rw
+37 28 8:49 / /srv rw - ext4 /dev/sdd1 rw
+38 37 0:53 / /srv rw - cifs //nas/srv rw
+",
+        );
+        let on_network = |path: &str| mount_of(&mounts, Path::new(path)).unwrap().is_network();
+        for path in ["/mnt/nas", "/mnt/nas/films/a", "/home/me/server/etc", "/mnt/c/Users", "/srv/www"] {
+            assert!(on_network(path), "{path}");
+        }
+        for path in ["/", "/home/me", "/data/a", "/mnt", "/mnt/nas2", "/mnt/nas/local/a"] {
+            assert!(!on_network(path), "{path}");
+        }
+        assert!(!is_on_network(Path::new("/proc")), "made up by the kernel, not by a server");
     }
 
     #[test]

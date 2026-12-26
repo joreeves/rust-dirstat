@@ -8,6 +8,7 @@
 //!   date as it goes, and [`Tree::settle`] puts the folders it touched back in order. This is
 //!   how a directory walk arrives.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -520,14 +521,14 @@ impl Tree {
 
     fn intern_ext(&mut self, name: &str) -> u32 {
         let ext = extension_of(name);
-        if let Some(&idx) = self.ext_map.get(ext.as_str()) {
+        if let Some(&idx) = self.ext_map.get(&*ext) {
             return idx;
         }
         let idx = self.exts.len() as u32;
-        self.exts.push(ExtStat { name: ext.clone().into_boxed_str(), bytes: 0, files: 0 });
+        self.exts.push(ExtStat { name: (&*ext).into(), bytes: 0, files: 0 });
         self.ext_rank.push(self.ext_order.len() as u32);
         self.ext_order.push(idx);
-        self.ext_map.insert(ext.into_boxed_str(), idx);
+        self.ext_map.insert(ext.into(), idx);
         idx
     }
 
@@ -863,11 +864,16 @@ impl Iterator for PreOrder<'_> {
 
 /// Lowercase extension of a file name: the text after the last dot, if the dot is not the
 /// first character (so `.gitignore` has no extension, matching `Path::extension`).
-pub fn extension_of(name: &str) -> String {
-    match name.rfind('.') {
-        Some(pos) if pos > 0 && pos + 1 < name.len() => name[pos + 1..].to_lowercase(),
-        _ => String::new(),
-    }
+///
+/// This runs for every file of a scan, so it only makes a new string where the name has
+/// something to lowercase.
+pub fn extension_of(name: &str) -> Cow<'_, str> {
+    let ext = match name.rfind('.') {
+        Some(pos) if pos > 0 => &name[pos + 1..],
+        _ => "",
+    };
+    let is_lowercase = ext.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase());
+    if is_lowercase { Cow::Borrowed(ext) } else { Cow::Owned(ext.to_lowercase()) }
 }
 
 #[cfg(test)]
@@ -1273,5 +1279,9 @@ mod tests {
         assert_eq!(extension_of(".gitignore"), "");
         assert_eq!(extension_of("noext"), "");
         assert_eq!(extension_of("trailing."), "");
+        assert_eq!(extension_of("song.Mp3"), "mp3");
+        assert_eq!(extension_of("ünïcode.ÄÖ"), "äö");
+        // Only a name that has something to lowercase needs a new string.
+        assert!(matches!(extension_of("video.mp4"), Cow::Borrowed("mp4")));
     }
 }

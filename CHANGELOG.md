@@ -6,6 +6,14 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Scanning a local disk is faster on computers with many processor cores: by about a third for a
+  folder of source code, and by about 15% for `C:\Windows`. A scan now reads a local disk with at
+  most 8 threads, because more of them slow each other down. Network drives still get all of them.
+- The `scan` and `diff` commands no longer lose time while their threads wait for each other.
+- The window needs about a sixth less memory while it scans, and reserves about a quarter less.
+
 ## [0.7.1] - 2026-12-26
 
 ### Fixed

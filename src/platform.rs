@@ -31,7 +31,7 @@ mod imp {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf, Prefix};
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -178,8 +178,22 @@ mod imp {
         format!("\"{}{}\"", trimmed.replace('"', "\\\""), "\\".repeat(trailing * 2))
     }
 
+    const DRIVE_REMOTE: u32 = 4;
+
+    pub fn is_on_network(path: &Path) -> bool {
+        let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+        match prefix.kind() {
+            Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                let root = wide(format!("{}:\\", char::from(letter)));
+                // SAFETY: NUL-terminated string.
+                unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+            }
+            _ => false,
+        }
+    }
+
     pub fn drives() -> Vec<DriveInfo> {
-        const DRIVE_REMOTE: u32 = 4;
         const DRIVE_CDROM: u32 = 5;
         // SAFETY: no arguments.
         let mask = unsafe { GetLogicalDrives() };
@@ -257,9 +271,9 @@ mod imp {
     use std::process::{Command, Stdio};
 
     #[cfg(target_os = "linux")]
-    pub use super::linux::{drives, is_elevated, mount_points};
+    pub use super::linux::{drives, is_elevated, is_on_network, mount_points};
     #[cfg(not(target_os = "linux"))]
-    pub use stubs::{drives, is_elevated, mount_points};
+    pub use stubs::{drives, is_elevated, is_on_network, mount_points};
 
     pub fn filesystem_name(_root: &Path) -> Option<String> {
         None
@@ -290,7 +304,7 @@ mod imp {
     #[cfg(not(target_os = "linux"))]
     mod stubs {
         use std::collections::HashSet;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
 
         use super::super::DriveInfo;
 
@@ -300,6 +314,9 @@ mod imp {
         pub fn is_elevated() -> bool {
             false
         }
+        pub fn is_on_network(_path: &Path) -> bool {
+            false
+        }
         pub fn mount_points() -> HashSet<PathBuf> {
             HashSet::new()
         }
@@ -307,8 +324,8 @@ mod imp {
 }
 
 pub use imp::{
-    detach_console_if_owned, drives, file_id, filesystem_name, install_dirs, is_elevated, mount_points, open_path,
-    relaunch_elevated,
+    detach_console_if_owned, drives, file_id, filesystem_name, install_dirs, is_elevated, is_on_network, mount_points,
+    open_path, relaunch_elevated,
 };
 
 /// Starts `command` and leaves it running, without handing it this process's standard input,

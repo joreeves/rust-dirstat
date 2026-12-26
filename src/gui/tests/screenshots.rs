@@ -233,7 +233,7 @@ fn demo_backup(src: &Tree) -> Tree {
                 stack.push((c, id));
                 continue;
             }
-            let size = match crate::model::extension_of(n.name()).as_str() {
+            let size = match &*crate::model::extension_of(n.name()) {
                 // Disk images and laptop backups have grown since; phone backups have shrunk.
                 "vhdx" => n.size - 9 * GB,
                 "zip" if rel.starts_with("Backups\\Laptop") => n.size - d.rng.size(&(GB..3 * GB)),
