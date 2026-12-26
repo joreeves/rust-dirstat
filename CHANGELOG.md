@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-26
+
 ### Changed
 
 - Scanning a local disk is faster on computers with many processor cores: by about a third for a
@@ -256,7 +258,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/joreeves/rust-dirstat/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/joreeves/rust-dirstat/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/joreeves/rust-dirstat/compare/v0.6.8...v0.7.0
 [0.6.8]: https://github.com/joreeves/rust-dirstat/compare/v0.6.7...v0.6.8
