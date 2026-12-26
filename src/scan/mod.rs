@@ -10,7 +10,8 @@ pub mod walk;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, mpsc};
+use std::thread;
 use std::time::Instant;
 
 pub use self::assemble::{Assembly, Event, Feed, LISTING_CHUNK, Listing};
@@ -134,18 +135,33 @@ pub fn walk_folder_events(path: &Path, progress: &Progress, sink: &(dyn Fn(Event
     walk::walk(path, 0, progress, &Feed::new(sink, 1))
 }
 
-/// Runs `report` and assembles the events it sends into the finished tree.
+/// Most events that wait to be added to the tree. A scan that is further ahead than that
+/// waits, so what it has found doesn't pile up in memory.
+const EVENTS_AHEAD: usize = 1024;
+
+/// Runs `report` and assembles the events it sends into the finished tree. That happens on a
+/// thread of its own, so the threads that read folders don't wait for each other to add theirs.
 fn collect<E>(paths: &[PathBuf], report: impl FnOnce(&Feed) -> Result<(), E>) -> Result<Tree, E> {
-    let state = Mutex::new(Assembly::new(paths));
-    let sink = |event| {
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (tree, assembly) = &mut *state;
-        assembly.apply(tree, event);
-    };
-    report(&Feed::new(&sink, paths.len()))?;
-    let (mut tree, assembly) = state.into_inner().unwrap_or_else(PoisonError::into_inner);
-    assembly.finish(&mut tree);
-    Ok(tree)
+    let (mut tree, mut assembly) = Assembly::new(paths);
+    let (tx, rx) = mpsc::sync_channel(EVENTS_AHEAD);
+    thread::scope(|scope| {
+        let assembling = scope.spawn(move || {
+            for event in rx {
+                assembly.apply(&mut tree, event);
+            }
+            (tree, assembly)
+        });
+        let sink = |event| {
+            // Only fails if the other thread has panicked, which `join` passes on.
+            let _ = tx.send(event);
+        };
+        let reported = report(&Feed::new(&sink, paths.len()));
+        drop(tx);
+        let (mut tree, assembly) = assembling.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        reported?;
+        assembly.finish(&mut tree);
+        Ok(tree)
+    })
 }
 
 fn scan_into(paths: &[PathBuf], method: Method, progress: &Progress, feed: &Feed) -> anyhow::Result<()> {
@@ -223,5 +239,31 @@ pub fn display_path(path: &Path) -> PathBuf {
         PathBuf::from(rest)
     } else {
         path.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Entry;
+
+    #[test]
+    fn a_scan_far_ahead_of_its_tree_loses_nothing() {
+        const LISTINGS: u64 = 5 * EVENTS_AHEAD as u64;
+        let paths = [PathBuf::from("some folder")];
+        let report = |feed: &Feed| {
+            let dir = feed.root(0, &paths[0]);
+            for i in 0..LISTINGS {
+                let entries = vec![Entry { name: format!("{i}.bin"), size: 1, flags: 0 }];
+                feed.send(Event::Listing(Listing { dir, first_subdir: 0, unreadable: false, entries }));
+            }
+            Ok::<(), Cancelled>(())
+        };
+        let tree = collect(&paths, report).unwrap();
+        let root = tree.node(tree.root());
+        assert_eq!((root.files, root.size, root.children.len() as u64), (LISTINGS, LISTINGS, LISTINGS));
+
+        let cancelled = collect(&paths, |feed| report(feed).and(Err(Cancelled)));
+        assert_eq!(cancelled.err(), Some(Cancelled));
     }
 }

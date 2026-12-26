@@ -134,13 +134,23 @@ const UNSETTLED: u32 = NO_EXT - 1;
 
 impl Outline {
     pub fn new(tree: &Tree) -> Self {
-        let mut o = Outline::default();
+        // Room for everything at once: lists that grow step by step end up with room to spare,
+        // and for a moment there are two of each. (Only what has no size gets no place.)
+        let top = tree.node(tree.root());
+        let room = (top.files + top.dirs) as usize + 1;
+        let mut o = Outline {
+            nodes: Vec::with_capacity(room),
+            sizes: Vec::with_capacity(room),
+            first_child: Vec::with_capacity(room),
+            child_count: Vec::with_capacity(room),
+            colors: Vec::with_capacity(room),
+        };
         // For each item: its children in the tree, kept from when the item was added so that
         // nothing is looked up twice. And the file type it passes up to the folder it is first
         // in: a folder is colored like its largest file, which is found by following the first
         // item down.
-        let mut children: Vec<&[NodeId]> = Vec::new();
-        let mut passed_up: Vec<u32> = Vec::new();
+        let mut children: Vec<&[NodeId]> = Vec::with_capacity(room);
+        let mut passed_up: Vec<u32> = Vec::with_capacity(room);
         let add = |o: &mut Outline, id: NodeId| -> (&[NodeId], u32) {
             let n = tree.node(id);
             o.nodes.push(id);
@@ -266,6 +276,8 @@ impl Outline {
                 places.push(kid as u32);
             }
         }
+        // Most items are in folders too small to split, so much of the room is left over.
+        items.shrink_to_fit();
         Layout { items, width, height }
     }
 }

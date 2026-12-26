@@ -9,19 +9,42 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use rayon::Scope;
+use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 
 use super::{Cancelled, Event, Feed, LISTING_CHUNK, Listing, Progress};
 use crate::model::{Entry, flags};
 use crate::platform;
 
+/// Most threads that read a local disk at the same time. With more of them a scan gets slower,
+/// not faster: they get in each other's way inside the system.
+const LOCAL_THREADS: usize = 8;
+
 /// Walks `root` as location number `part`, sending each folder's contents to `feed` as soon
 /// as it has been read.
+///
+/// It starts threads of its own for that, unless it is called on a thread of a rayon pool: then
+/// it uses that pool.
 pub fn walk(root: &Path, part: usize, progress: &Progress, feed: &Feed) -> Result<(), Cancelled> {
     let key = feed.root(part, root);
     let walk = Walk { mounts: platform::mount_points(), progress, feed };
-    rayon::scope(|scope| walk.folder(scope, root, key));
+    let read = || rayon::scope(|scope| walk.folder(scope, root, key));
+    let own_threads = if rayon::current_thread_index().is_none() { threads_for(root) } else { None };
+    match own_threads {
+        Some(threads) => threads.install(read),
+        None => read(),
+    }
     if progress.is_cancelled() { Err(Cancelled) } else { Ok(()) }
+}
+
+/// The threads to read `root` with. (`None` if they couldn't be started; then the ones rayon
+/// shares have to do.)
+fn threads_for(root: &Path) -> Option<ThreadPool> {
+    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // A server takes long to answer but can answer many at once, so there more threads help.
+    if !platform::is_on_network(root) {
+        threads = threads.min(LOCAL_THREADS);
+    }
+    ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("scan-{i}")).build().ok()
 }
 
 struct Walk<'a> {
@@ -122,4 +145,32 @@ impl Walk<'_> {
 /// The file was deleted after its folder was listed, so nothing is missing.
 fn is_gone(e: &std::io::Error) -> bool {
     e.kind() == ErrorKind::NotFound
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_disk_is_read_with_a_few_threads_and_a_server_with_all() {
+        let all = std::thread::available_parallelism().unwrap().get();
+        let threads = |path: &str| threads_for(Path::new(path)).unwrap().current_num_threads();
+        assert_eq!(threads(if cfg!(windows) { "C:\\" } else { "/" }), all.min(LOCAL_THREADS));
+        if cfg!(windows) {
+            assert_eq!(threads(r"\\server\share\folder"), all);
+        }
+    }
+
+    #[test]
+    fn a_scan_called_on_a_pools_thread_uses_that_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a").join("b")).unwrap();
+        let used = std::sync::Mutex::new(HashSet::new());
+        let sink = |_: Event| {
+            used.lock().unwrap().insert(std::thread::current().name().map(String::from));
+        };
+        let pool = ThreadPoolBuilder::new().num_threads(2).thread_name(|_| "chosen".into()).build().unwrap();
+        pool.install(|| walk(dir.path(), 0, &Progress::new(), &Feed::new(&sink, 1))).unwrap();
+        assert_eq!(*used.lock().unwrap(), HashSet::from([Some("chosen".to_string())]));
+    }
 }
