@@ -1,12 +1,12 @@
 //! The file dialogs, and what is done with the path they return.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui;
 
 use super::App;
 use super::actions::ExportFormat;
+use super::task::Task;
 use crate::diff::Side;
 
 /// What a path is asked for.
@@ -24,7 +24,7 @@ pub(super) enum Purpose {
 pub(super) struct OpenDialog {
     pub(super) purpose: Purpose,
     /// Gets the chosen path, or `None` if the dialog was canceled.
-    pub(super) rx: Receiver<Option<PathBuf>>,
+    pub(super) task: Task<Option<PathBuf>>,
 }
 
 impl App {
@@ -65,26 +65,19 @@ impl App {
         }
         // Elsewhere the window would stand still, and the desktop would soon say that it isn't
         // responding. So wait on a thread; the window can't be used meanwhile (see `App::ui`).
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(ask());
-            ctx.request_repaint();
-        });
-        self.dialog = Some(OpenDialog { purpose, rx });
+        match Task::spawn("file-dialog", ctx, ask) {
+            Ok(task) => self.dialog = Some(OpenDialog { purpose, task }),
+            Err(e) => self.error(format!("Could not open the file dialog: {e}")),
+        }
     }
 
     /// Takes in the path from an open dialog once there is one.
     pub(super) fn poll_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &self.dialog else { return };
         let purpose = dialog.purpose;
-        let path = match dialog.rx.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            Ok(path) => path,
-            Err(TryRecvError::Disconnected) => None,
-        };
+        let Some(result) = dialog.task.poll() else { return };
         self.dialog = None;
-        if let Some(path) = path {
+        if let Ok(Some(path)) = result {
             self.use_path(purpose, path, ctx);
         }
     }

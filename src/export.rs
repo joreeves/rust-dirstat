@@ -33,10 +33,9 @@ fn join(parent: &str, name: &str) -> String {
 pub fn write_csv<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>, out: W) -> anyhow::Result<()> {
     let mut w = csv::Writer::from_writer(out);
     w.write_record(["path", "type", "size_bytes", "files", "folders", "extension", "depth"])?;
-    let base_path = tree.path_of(from).map(|p| p.display().to_string());
     // A multi-drive tree's virtual root has no path; its children ("C:\", "D:\") are absolute.
-    let virtual_root = base_path.is_none() && from == tree.root();
-    let base = base_path.unwrap_or_else(|| tree.node(from).name().to_string());
+    let virtual_root = from == tree.root() && tree.path_of(from).is_none();
+    let base = tree.path_or_name(from);
     let mut paths: Vec<String> = Vec::new();
     for (id, depth) in tree.preorder(from, max_depth) {
         let n = tree.node(id);

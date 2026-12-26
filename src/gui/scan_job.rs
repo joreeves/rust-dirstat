@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use super::view::View;
-use super::{App, paths_label};
+use super::App;
 use crate::model::{Emptied, NodeId, Tree};
 use crate::scan::{self, Assembly, Cancelled, Progress};
-use crate::util::{format_count, format_size};
+use crate::util::{format_count, format_size, paths_label};
 
 /// Longest the window spends per frame adding what a running scan has found to the tree.
 pub(super) const GROW_BUDGET: Duration = Duration::from_millis(8);
@@ -110,7 +110,7 @@ impl App {
             return;
         }
         // A delete that is still running may be inside the folder, and an export reads the tree.
-        if self.jobs_running > 0 {
+        if !self.jobs.is_empty() {
             self.info("Rescanning has to wait until the delete or export that is running has finished");
             return;
         }

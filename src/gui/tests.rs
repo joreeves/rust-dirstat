@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Key, Modifiers, PointerButton, Pos2};
@@ -10,6 +10,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 
 use super::actions::ExportFormat;
+use super::jobs::JobKind;
 use super::scan_job::ScanMessage;
 use super::screens::drive_label;
 use super::*;
@@ -236,16 +237,17 @@ fn update_notice_appears_when_a_newer_release_is_found() {
     h.run_steps(2);
     assert!(h.query_by_label_contains("Update available").is_none());
     // Stand in for the background check (tests never call GitHub).
-    let (tx, rx) = mpsc::channel();
-    h.state_mut().update_rx = Some(rx);
+    let (tx, check) = Task::played();
+    h.state_mut().update_check = Some(check);
     h.run_steps(2);
     assert!(h.query_by_label_contains("Update available").is_none(), "nothing until the check answers");
     let url = "https://github.com/joreeves/rust-dirstat/releases/tag/v9.0.0";
-    tx.send(update::Release { version: update::Version(9, 0, 0), tag: "v9.0.0".into(), url: url.into(), installer: None }).unwrap();
+    let release = update::Release { version: update::Version(9, 0, 0), tag: "v9.0.0".into(), url: url.into(), installer: None };
+    tx.send(Some(release)).unwrap();
     h.run_steps(2);
     // Tests run from target\, not an installed copy: the notice links to the release page.
     h.get_by_label("⬆ Update available: v9.0.0");
-    assert!(h.state().update_rx.is_none());
+    assert!(h.state().update_check.is_none());
     assert_eq!(h.state().update.as_ref().map(|r| r.url.as_str()), Some(url));
 }
 
@@ -672,8 +674,8 @@ fn context_menu_copy_path() {
 
 /// A file dialog that is still open, as it is outside Windows while the window goes on.
 fn open_file_dialog(h: &mut Harness<'_, App>, purpose: Purpose) -> mpsc::Sender<Option<PathBuf>> {
-    let (tx, rx) = mpsc::channel();
-    h.state_mut().dialog = Some(OpenDialog { purpose, rx });
+    let (tx, task) = Task::played();
+    h.state_mut().dialog = Some(OpenDialog { purpose, task });
     h.run_steps(2);
     tx
 }
@@ -710,7 +712,7 @@ fn the_window_waits_for_an_open_file_dialog() {
     let file = fx.root.join("export.csv");
     let tx = open_file_dialog(&mut h, Purpose::Export(ExportFormat::Csv));
     tx.send(Some(file.clone())).unwrap();
-    wait(&mut h, "the export", |app| app.dialog.is_none() && app.jobs_running == 0);
+    wait(&mut h, "the export", |app| app.dialog.is_none() && app.jobs.is_empty());
     assert!(fs::read_to_string(file).unwrap().contains("nested.dat"));
 
     // A dialog that ends without an answer doesn't lock the window for good.
@@ -960,7 +962,7 @@ fn completed_delete_and_rescan_update_tree_and_treemap() {
     // A finished Recycle Bin job removes the node and re-renders.
     let path = tree(h.state()).path_of(big).unwrap();
     let epoch = h.state().epoch;
-    h.state_mut().finish_job(JobResult::Deleted { epoch, node: big, path, result: Ok(()) });
+    assert!(h.state_mut().finish_job(JobKind::Delete { epoch, node: big }, &path, &Ok(())));
     assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 400_000);
     assert!(!h.state().treemap.is_current());
     wait(&mut h, "re-render after delete", |app| app.treemap.is_current());
@@ -982,11 +984,11 @@ fn completed_delete_and_rescan_update_tree_and_treemap() {
     assert_eq!(h.state().message.as_ref().map(|m| m.text.as_str()), Some(rescanned.as_str()));
 
     // While a delete or an export is still running, a rescan has to wait.
-    h.state_mut().jobs_running = 1;
+    let _export = played_job(&mut h, JobKind::Export, fx.root.join("export.csv"));
     h.state_mut().apply(Action::Rescan(alpha), &ctx);
     assert!(h.state().scan.is_none());
     assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Rescanning has to wait")));
-    h.state_mut().jobs_running = 0;
+    h.state_mut().jobs.clear();
 
     // Rescanning the top folder is a scan of everything, into a new tree.
     fs::write(fx.root.join("top.iso"), vec![1u8; 5_000]).unwrap();
@@ -1459,7 +1461,7 @@ fn the_highlighted_file_type_is_followed_when_a_delete_reorders_them() {
     let big = node_named(h.state(), "big.bin");
     let path = tree(h.state()).path_of(big).unwrap();
     let epoch = h.state().epoch;
-    h.state_mut().finish_job(JobResult::Deleted { epoch, node: big, path, result: Ok(()) });
+    assert!(h.state_mut().finish_job(JobKind::Delete { epoch, node: big }, &path, &Ok(())));
     assert_eq!((largest_ext(h.state()), highlighted_ext(h.state())), ("dat", Some("dat")));
 }
 
@@ -1492,15 +1494,14 @@ fn a_change_waits_while_something_else_reads_the_tree() {
     // A delete finishes while the tree is being read, as the treemap or an export does.
     let reader = h.state().loaded.as_ref().unwrap().tree.clone();
     let epoch = h.state().epoch;
-    h.state_mut().jobs_running = 1;
-    h.state().jobs_tx.send(JobResult::Deleted { epoch, node: big, path, result: Ok(()) }).unwrap();
+    played_job(&mut h, JobKind::Delete { epoch, node: big }, path).send(Ok(())).unwrap();
     h.run_steps(3);
     assert!(tree(h.state()).is_reachable(big), "not yet");
-    assert_eq!(h.state().jobs_running, 1, "still at it");
+    assert_eq!(h.state().jobs.len(), 1, "still at it");
     drop(reader);
     h.run_steps(1);
     assert!(!tree(h.state()).is_reachable(big));
-    assert_eq!(h.state().jobs_running, 0);
+    assert!(h.state().jobs.is_empty());
     assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Moved ")));
     assert_eq!(on_screen(h.state()), shown, "the same tree, not a changed copy");
 
@@ -1549,6 +1550,40 @@ fn a_waiting_rescan_is_forgotten_when_another_tree_is_shown() {
     assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Scanned ")));
 }
 
+/// A delete or an export that ends when the test says how.
+fn played_job(h: &mut Harness<'_, App>, kind: JobKind, path: PathBuf) -> mpsc::Sender<Result<(), String>> {
+    let (tx, task) = Task::played();
+    h.state_mut().jobs.push(Job { kind, path, task, outcome: None });
+    tx
+}
+
+#[test]
+fn a_crashed_delete_or_export_is_over() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    let (big, alpha) = (node_named(h.state(), "big.bin"), node_named(h.state(), "alpha_dir"));
+    let delete = JobKind::Delete { epoch: h.state().epoch, node: big };
+    for (kind, message) in [
+        (JobKind::Export, "Export to some.file failed: it stopped unexpectedly"),
+        (delete, "Could not delete some.file: it stopped unexpectedly"),
+    ] {
+        // A thread that panics lets go of its end without having sent anything.
+        drop(played_job(&mut h, kind, "some.file".into()));
+        h.run_steps(1);
+        let shown = h.state_mut().message.take().unwrap();
+        assert_eq!((shown.text.as_str(), shown.error), (message, true));
+        assert!(h.state().jobs.is_empty());
+    }
+    assert!(tree(h.state()).is_reachable(big));
+
+    // So a folder can be rescanned again.
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::Rescan(alpha), &ctx);
+    assert!(h.state().scan.is_some() || h.state().rescan_waiting.is_some());
+    wait(&mut h, "the rescan", |app| scanned(app) && app.rescan_waiting.is_none());
+    assert!(h.state().message.as_ref().is_some_and(|m| m.text.starts_with("Rescanned ")));
+}
+
 #[test]
 fn a_result_for_an_earlier_tree_is_not_applied() {
     let fx = fixture();
@@ -1556,7 +1591,7 @@ fn a_result_for_an_earlier_tree_is_not_applied() {
     let big = node_named(h.state(), "big.bin");
     let path = tree(h.state()).path_of(big).unwrap();
     let earlier = h.state().epoch - 1;
-    h.state_mut().finish_job(JobResult::Deleted { epoch: earlier, node: big, path, result: Ok(()) });
+    assert!(h.state_mut().finish_job(JobKind::Delete { epoch: earlier, node: big }, &path, &Ok(())));
     assert!(tree(h.state()).is_reachable(big));
     assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 1_000_000);
 }

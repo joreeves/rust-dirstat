@@ -1,5 +1,7 @@
 //! Small formatting helpers shared by the CLI and the GUI.
 
+use std::path::Path;
+
 /// Formats a byte count with binary units, e.g. `1.50 GiB`.
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -14,6 +16,11 @@ pub fn format_size(bytes: u64) -> String {
     }
     let decimals = if value >= 100.0 { 0 } else if value >= 10.0 { 1 } else { 2 };
     format!("{value:.decimals$} {}", UNITS[unit])
+}
+
+/// "C:\ + D:\" style name for one or more locations.
+pub fn paths_label(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> String {
+    paths.into_iter().map(|p| p.as_ref().display().to_string()).collect::<Vec<_>>().join(" + ")
 }
 
 /// Formats an integer with thousands separators, e.g. `1,234,567`.
@@ -54,5 +61,11 @@ mod tests {
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(1000), "1,000");
         assert_eq!(format_count(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn several_locations() {
+        assert_eq!(paths_label(["/data"]), "/data");
+        assert_eq!(paths_label(["C:\\", "D:\\"]), "C:\\ + D:\\");
     }
 }

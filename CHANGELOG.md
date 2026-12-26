@@ -6,6 +6,11 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A delete or an export that stops unexpectedly is reported, and no longer keeps folders from being
+  rescanned until the window is opened again.
+
 ## [0.7.2] - 2026-12-26
 
 ### Changed

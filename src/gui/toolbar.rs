@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use eframe::egui::{self, Align, Button, Color32, Layout, RichText, TextStyle, TextWrapMode, WidgetText};
+use eframe::egui::{self, Align, Button, Layout, RichText, TextStyle, TextWrapMode, WidgetText};
 
-use super::App;
 use super::actions::{Action, ExportFormat};
+use super::{App, ERROR_COLOR, WARNING_COLOR};
 use crate::diff::Side;
 use crate::scan::{Method, mft};
 use crate::util::{format_count, format_size};
@@ -125,7 +125,7 @@ impl App {
                     && m.at.elapsed() < Duration::from_secs(15)
                 {
                     ui.separator();
-                    let color = if m.error { Color32::from_rgb(235, 90, 70) } else { ui.visuals().text_color() };
+                    let color = if m.error { ERROR_COLOR } else { ui.visuals().text_color() };
                     short_label(ui, RichText::new(&m.text).color(color), ui.available_width() * 0.5);
                     ui.add_space(8.0);
                 }
@@ -145,14 +145,11 @@ impl App {
             } else {
                 ui.label(format!("{totals}  •  {} in {:.1} s", t.info.method, t.info.elapsed.as_secs_f64()));
             }
-            if t.info.unreadable > 0 {
-                ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(t.info.unreadable))).color(Color32::from_rgb(230, 160, 40)));
-            }
+            unreadable_label(ui, t.info.unreadable);
             if let Some(sel) = l.view.selected.filter(|&s| t.is_reachable(s)) {
                 ui.separator();
                 let n = t.node(sel);
-                let path = t.path_of(sel).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
-                path_label(ui, path, format!("({})", format_size(n.size)));
+                path_label(ui, t.path_or_name(sel), format!("({})", format_size(n.size)));
             }
         } else if let Some(c) = &self.compared {
             let d = &c.diff;
@@ -166,10 +163,7 @@ impl App {
                 method,
                 d.elapsed.as_secs_f64()
             ));
-            let unreadable = d.left.info.unreadable + d.right.info.unreadable;
-            if unreadable > 0 {
-                ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(unreadable))).color(Color32::from_rgb(230, 160, 40)));
-            }
+            unreadable_label(ui, d.left.info.unreadable + d.right.info.unreadable);
             if let Some(sel) = c.view.selected {
                 ui.separator();
                 let e = d.entry(sel);
@@ -177,6 +171,13 @@ impl App {
                 path_label(ui, d.display_path(sel), format!("(left {}, right {})", side(Side::Left), side(Side::Right)));
             }
         }
+    }
+}
+
+/// Warns that `folders` folders couldn't be read, if there are any.
+fn unreadable_label(ui: &mut egui::Ui, folders: u64) {
+    if folders > 0 {
+        ui.label(RichText::new(format!("⚠ {} unreadable folders", format_count(folders))).color(WARNING_COLOR));
     }
 }
 

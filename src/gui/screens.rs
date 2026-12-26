@@ -6,12 +6,12 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Button, ProgressBar, RichText};
 
+use super::App;
 use super::actions::Action;
 use super::compare::CompareJob;
 use super::scan_job::ScanJob;
-use super::{App, paths_label};
 use crate::scan::{Progress, mft};
-use crate::util::{format_count, format_size};
+use crate::util::{format_count, format_size, paths_label};
 
 impl App {
     /// "Scan N selected drives" and "Scan all local drives" buttons. Returns true if a scan was

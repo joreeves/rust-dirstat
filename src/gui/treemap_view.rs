@@ -1,7 +1,7 @@
 //! The treemap panel: renders on a background thread into a texture, then handles hover,
 //! selection, zoom and the context menu on top of it.
 
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
@@ -9,6 +9,7 @@ use eframe::egui::{
 };
 
 use super::actions::{Action, context_menu};
+use super::task::{Crashed, Task};
 use super::{View, diff_view};
 use crate::diff::Diff;
 use crate::model::{NodeId, Tree};
@@ -44,7 +45,6 @@ struct Key {
 }
 
 struct Rendered {
-    key: Key,
     outline: Arc<Outline>,
     layout: Arc<Layout>,
     image: ColorImage,
@@ -56,7 +56,11 @@ pub struct TreemapView {
     /// Layout matching the current texture.
     layout: Option<Arc<Layout>>,
     shown: Option<Key>,
-    pending: Option<mpsc::Receiver<Rendered>>,
+    /// The image being rendered, and what it shows.
+    pending: Option<(Key, Task<Rendered>)>,
+    /// What an image couldn't be rendered of (the work crashed). It would fail again, so that has
+    /// to wait until something is different.
+    failed: Option<Key>,
     /// The tree's sizes as the layout wants them, and the generation they were taken at. Kept
     /// so that a new size or zoom only needs a new layout, which is quick enough to follow a
     /// resize as it happens.
@@ -149,7 +153,7 @@ pub fn show(ui: &mut egui::Ui, source: &Source, view: &mut View, tm: &mut Treema
     ui.horizontal(|ui| {
         ui.strong("Treemap");
         let zoom_path = match source {
-            Source::Scan(_) => tree.path_of(view.zoom).map(|p| p.display().to_string()).unwrap_or_else(|| tree.node(view.zoom).name().to_string()),
+            Source::Scan(_) => tree.path_or_name(view.zoom),
             Source::Diff(diff) => diff.display_path(view.zoom),
         };
         ui.label(RichText::new(zoom_path).monospace());
@@ -268,9 +272,8 @@ fn tooltip(ui: &mut egui::Ui, tree: &Tree, zoom: NodeId, layout: &Layout, i: usi
     let item = &layout.items[i];
     let n = tree.node(item.node);
     let zoom_size = tree.node(zoom).size;
-    let path = tree.path_of(item.node).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
     ui.strong(n.name());
-    ui.label(RichText::new(path).monospace().weak());
+    ui.label(RichText::new(tree.path_or_name(item.node)).monospace().weak());
     ui.label(format!("{}  ({:.2}% of view)", format_size(n.size), percent(n.size, zoom_size)));
     if n.is_dir() {
         ui.label(format!("{} files, {} folders", format_count(n.files), format_count(n.dirs)));
@@ -280,20 +283,19 @@ fn tooltip(ui: &mut egui::Ui, tree: &Tree, zoom: NodeId, layout: &Layout, i: usi
 }
 
 fn receive(tm: &mut TreemapView, ctx: &egui::Context) {
-    let Some(rx) = &tm.pending else { return };
-    match rx.try_recv() {
+    let Some((key, result)) = tm.pending.as_ref().and_then(|(key, task)| Some((*key, task.poll()?))) else { return };
+    tm.pending = None;
+    match result {
         Ok(r) => {
             match &mut tm.texture {
                 Some(t) => t.set(r.image, TextureOptions::NEAREST),
                 None => tm.texture = Some(ctx.load_texture("treemap", r.image, TextureOptions::NEAREST)),
             }
             tm.layout = Some(r.layout);
-            tm.outline = Some((r.key.generation, r.outline));
-            tm.shown = Some(r.key);
-            tm.pending = None;
+            tm.outline = Some((key.generation, r.outline));
+            tm.shown = Some(key);
         }
-        Err(mpsc::TryRecvError::Empty) => {}
-        Err(mpsc::TryRecvError::Disconnected) => tm.pending = None,
+        Err(Crashed) => tm.failed = Some(key),
     }
 }
 
@@ -301,47 +303,51 @@ fn receive(tm: &mut TreemapView, ctx: &egui::Context) {
 /// asks for a new frame when it's done, and that frame starts the next: while the panel is being
 /// resized, one render follows the other.)
 fn request(tm: &mut TreemapView, source: &Source, key: Key, background: Color32, ctx: &egui::Context) {
-    if tm.shown == Some(key) || tm.pending.is_some() {
+    if tm.shown == Some(key) || tm.failed == Some(key) || tm.pending.is_some() {
         return;
     }
     // Only the highlight changed: draw the same layout again.
     let same_layout = tm.shown.is_some_and(|s| Key { highlight: key.highlight, ..s } == key);
     let layout = tm.layout.clone().filter(|_| same_layout);
     let outline = tm.outline.as_ref().filter(|(generation, _)| *generation == key.generation).map(|(_, outline)| outline.clone());
-    tm.pending = Some(spawn_render(source.clone(), key, outline, layout, background, ctx.clone()));
+    let source = source.clone();
+    let render = move || {
+        let [w, h] = key.size;
+        let outline = outline.unwrap_or_else(|| Arc::new(Outline::new(source.tree())));
+        let layout = layout.unwrap_or_else(|| Arc::new(outline.layout(source.tree(), key.zoom, w as f32, h as f32)));
+        let pixels = match &source {
+            Source::Scan(tree) => treemap::render(&layout, tree, w, h, background, key.highlight),
+            // Here the highlight is a status: light up the files that differ that way.
+            Source::Diff(diff) => treemap::render_with(&layout, w, h, background, |item| {
+                let status = diff.color_status(item.node);
+                let lit = key.highlight == Some(status.index() as u32) && diff.tree.node(item.node).is_file();
+                Paint { color: status.rgb(), lit }
+            }),
+        };
+        Rendered { outline, layout, image: ColorImage::new([w, h], pixels) }
+    };
+    // (If the thread can't be started, the next frame tries again.)
+    tm.pending = Task::spawn("treemap", ctx, render).ok().map(|task| (key, task));
 }
 
-fn spawn_render(
-    source: Source,
-    key: Key,
-    outline: Option<Arc<Outline>>,
-    layout: Option<Arc<Layout>>,
-    background: Color32,
-    ctx: egui::Context,
-) -> mpsc::Receiver<Rendered> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("treemap".into())
-        .spawn(move || {
-            let [w, h] = key.size;
-            let outline = outline.unwrap_or_else(|| Arc::new(Outline::new(source.tree())));
-            let layout = layout.unwrap_or_else(|| Arc::new(outline.layout(source.tree(), key.zoom, w as f32, h as f32)));
-            let pixels = match &source {
-                Source::Scan(tree) => treemap::render(&layout, tree, w, h, background, key.highlight),
-                // Here the highlight is a status: light up the files that differ that way.
-                Source::Diff(diff) => treemap::render_with(&layout, w, h, background, |item| {
-                    let status = diff.color_status(item.node);
-                    let lit = key.highlight == Some(status.index() as u32) && diff.tree.node(item.node).is_file();
-                    Paint { color: status.rgb(), lit }
-                }),
-            };
-            let image = ColorImage::new([w, h], pixels);
-            // The tree can only change while nothing else reads it: let go of it before the
-            // window hears that the image is done.
-            drop(source);
-            let _ = tx.send(Rendered { key, outline, layout, image });
-            ctx.request_repaint();
-        })
-        .expect("failed to spawn treemap thread");
-    rx
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_that_crashes_is_not_tried_again_until_something_changes() {
+        let ctx = egui::Context::default();
+        let source = Source::Scan(Arc::new(Tree::new("X:/data")));
+        let key = Key { zoom: source.tree().root(), size: [40, 30], generation: 0, dark: true, highlight: None };
+        // Rendering this one ended without an image.
+        let mut tm = TreemapView { pending: Some((key, Task::played().1)), ..Default::default() };
+        receive(&mut tm, &ctx);
+        request(&mut tm, &source, key, Color32::BLACK, &ctx);
+        assert!(tm.pending.is_none(), "it would crash again, in every frame");
+
+        tm.invalidate();
+        let changed = Key { generation: tm.generation, ..key };
+        request(&mut tm, &source, changed, Color32::BLACK, &ctx);
+        assert!(tm.pending.is_some());
+    }
 }

@@ -3,10 +3,10 @@
 
 use eframe::egui::{self, Button, Color32, RichText, Sense};
 
-use super::View;
 use super::actions::Action;
 use super::columns::Columns;
 use super::tree_view::{CHROME_WIDTH, NAME_MIN_WIDTH, expander, handle_keys, icon, node_table, right, row_height};
+use super::{View, WARNING_COLOR};
 use crate::diff::{Diff, Side, Status, format_delta};
 use crate::model::NodeId;
 use crate::platform::FILE_MANAGER;
@@ -77,7 +77,7 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
                         text = text.italics();
                     }
                     if n.is_unreadable() {
-                        text = text.color(Color32::from_rgb(230, 160, 40));
+                        text = text.color(WARNING_COLOR);
                     }
                     let label = ui.label(text);
                     if n.is_unreadable() {
