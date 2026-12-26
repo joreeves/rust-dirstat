@@ -1,6 +1,6 @@
 [package]
 name = "rust-dirstat"
-version = "0.7.3"
+version = "0.8.0"
 edition = "2024"
 # What eframe 0.37 needs.
 rust-version = "1.95"
