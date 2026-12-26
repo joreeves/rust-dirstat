@@ -1,4 +1,4 @@
-﻿//! FILE record header and attribute parsing (zero-copy views into a fixed-up record).
+//! FILE record header and attribute parsing (zero-copy views into a fixed-up record).
 
 use super::error::{OrCorrupt, ParseError};
 use super::le::{slice_at, u8_at, u16_at, u32_at, u64_at};

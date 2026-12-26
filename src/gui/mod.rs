@@ -21,15 +21,14 @@ mod view;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
+use eframe::egui::{self, Color32};
 
 use self::actions::Action;
 use self::compare::{CompareDialog, CompareJob, Compared};
 use self::dialogs::{OpenDialog, Purpose};
-use self::jobs::JobResult;
+use self::jobs::Job;
 use self::scan_job::{GROW_BUDGET, HIDDEN_GROW_BUDGET, Loaded, ScanJob};
 use self::task::Task;
 use self::treemap_view::{Source, TreemapView};
@@ -124,6 +123,11 @@ fn window_icon() -> egui::IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon-256.png")).expect("the bundled icon is a valid PNG")
 }
 
+/// The color of what went wrong only in part, like folders that couldn't be read.
+const WARNING_COLOR: Color32 = Color32::from_rgb(230, 160, 40);
+/// The color of what failed.
+const ERROR_COLOR: Color32 = Color32::from_rgb(235, 90, 70);
+
 /// Narrowest the side panel (the file types, or the summary of a comparison) can be dragged.
 const SIDE_MIN_WIDTH: f32 = 240.0;
 
@@ -162,11 +166,6 @@ impl Panels<'_> {
     }
 }
 
-/// "C:\ + D:\" style label for a list of scan targets.
-fn paths_label(paths: &[PathBuf]) -> String {
-    paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" + ")
-}
-
 struct Message {
     text: String,
     error: bool,
@@ -192,11 +191,8 @@ pub struct App {
     treemap: TreemapView,
     /// Counts the trees shown so far, so a job's result is never applied to a later tree.
     epoch: u64,
-    jobs_tx: Sender<JobResult>,
-    jobs_rx: Receiver<JobResult>,
-    jobs_running: usize,
-    /// Results of jobs that change the tree, waiting until nothing else reads it.
-    finished: Vec<JobResult>,
+    /// The deletes and exports that are running, or wait for the tree to show what they did.
+    jobs: Vec<Job>,
     /// A folder to rescan as soon as nothing else reads the tree, and the [`Self::epoch`] it
     /// belongs to.
     rescan_waiting: Option<(u64, NodeId)>,
@@ -204,7 +200,7 @@ pub struct App {
     message: Option<Message>,
     /// A newer release, once the background update check has found one.
     update: Option<update::Release>,
-    update_rx: Option<Receiver<update::Release>>,
+    update_check: Option<Task<Option<update::Release>>>,
     /// Whether an update can upgrade this copy in place.
     installed: Installed,
     /// Downloading the update's installer.
@@ -216,7 +212,6 @@ pub struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>, method: Method) -> Self {
         cc.egui_ctx.global_style_mut(|style| style.interaction.selectable_labels = false);
-        let (jobs_tx, jobs_rx) = mpsc::channel();
         let mut app = Self {
             method,
             elevated: platform::is_elevated(),
@@ -231,15 +226,12 @@ impl App {
             dialog: None,
             treemap: TreemapView::default(),
             epoch: 0,
-            jobs_tx,
-            jobs_rx,
-            jobs_running: 0,
-            finished: Vec::new(),
+            jobs: Vec::new(),
             rescan_waiting: None,
             confirm_delete: None,
             message: None,
             update: None,
-            update_rx: None,
+            update_check: None,
             installed: update::installed(),
             updating: None,
             update_error: None,
@@ -324,7 +316,7 @@ impl App {
             // About 60 fps for the spinner, the counters and the growing tree (frames aren't
             // paced by vsync).
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.jobs_running > 0 || self.rescan_waiting.is_some() {
+        } else if !self.jobs.is_empty() || self.rescan_waiting.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

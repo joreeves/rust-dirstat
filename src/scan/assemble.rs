@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::model::{Entry, NodeId, ScanInfo, Tree, flags};
+use crate::util::paths_label;
 
 /// What a running scan reports, in order.
 #[derive(Debug)]
@@ -114,11 +115,6 @@ impl<'a> Feed<'a> {
     }
 }
 
-/// "C:\ + D:\" style name for several locations.
-fn joined(paths: impl IntoIterator<Item = impl AsRef<Path>>) -> String {
-    paths.into_iter().map(|p| p.as_ref().display().to_string()).collect::<Vec<_>>().join(" + ")
-}
-
 /// Grows a [`Tree`] from the [`Event`]s of one scan.
 ///
 /// The tree is passed to each call instead of being kept here, so the window can share it with
@@ -149,7 +145,7 @@ impl Assembly {
         let multi = paths.len() > 1;
         let tree = match paths {
             [one] => Tree::new(one),
-            _ => Tree::virtual_root(&joined(paths)),
+            _ => Tree::virtual_root(&paths_label(paths)),
         };
         let assembly = Self {
             multi,
@@ -246,7 +242,7 @@ impl Assembly {
         } else {
             let root_path = |part: &usize| self.roots.get(*part).and_then(|r| r.as_ref()).map(|(_, path)| path.as_path());
             let paths: Vec<&Path> = self.done.iter().filter_map(|(part, _)| root_path(part)).collect();
-            tree.set_name(tree.root(), &joined(paths));
+            tree.set_name(tree.root(), &paths_label(paths));
             let mut merged = ScanInfo::default();
             let mut notes = Vec::new();
             for (part, info) in &self.done {

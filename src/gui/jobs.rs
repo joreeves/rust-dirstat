@@ -1,21 +1,39 @@
 //! Deleting and exporting, which run in the background, and applying what they did.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{self, Button, Color32, RichText};
 
 use super::App;
 use super::actions::{Action, ExportFormat};
+use super::task::Task;
+use crate::export;
 use crate::model::NodeId;
 use crate::platform::{self, TRASH};
 use crate::util::{format_count, format_size};
 
-pub(super) enum JobResult {
-    /// `epoch` is [`App::epoch`] when the job started: the tree `node` belongs to.
-    Deleted { epoch: u64, node: NodeId, path: PathBuf, result: Result<(), String> },
-    Exported { path: PathBuf, result: Result<(), String> },
+/// A delete or an export that runs in the background.
+pub(super) struct Job {
+    pub(super) kind: JobKind,
+    /// What is deleted, or the file that is written.
+    pub(super) path: PathBuf,
+    pub(super) task: Task<Outcome>,
+    /// How it ended, when that can't be shown yet (see [`App::finish_job`]).
+    pub(super) outcome: Option<Outcome>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JobKind {
+    /// `epoch` is [`App::epoch`] when the job started: the tree `node` belongs to.
+    Delete { epoch: u64, node: NodeId },
+    Export,
+}
+
+/// How a job ended, or why it failed.
+type Outcome = Result<(), String>;
 
 impl App {
     /// Whether something is mounted on `id` or anywhere inside it, at this moment. Such a thing
@@ -28,40 +46,56 @@ impl App {
     /// Moves `id` to the Recycle Bin (or trash) in the background.
     pub(super) fn start_delete(&mut self, id: NodeId, ctx: &egui::Context) {
         let Some(path) = self.node_path(id) else { return };
-        let (tx, ctx2, epoch) = (self.jobs_tx.clone(), ctx.clone(), self.epoch);
-        self.jobs_running += 1;
-        self.info(format!("Moving {} to the {TRASH}…", path.display()));
-        std::thread::spawn(move || {
-            let result = trash::delete(&path).map_err(|e| e.to_string());
-            let _ = tx.send(JobResult::Deleted { epoch, node: id, path, result });
-            ctx2.request_repaint();
-        });
+        let kind = JobKind::Delete { epoch: self.epoch, node: id };
+        let doing = format!("Moving {} to the {TRASH}…", path.display());
+        self.start_job(kind, path, doing, ctx, |path| trash::delete(path).map_err(|e| e.to_string()));
     }
 
-    /// Shows the results that have come in, except those that have to wait.
-    pub(super) fn poll_jobs(&mut self) {
-        self.finished.extend(self.jobs_rx.try_iter());
-        for result in std::mem::take(&mut self.finished) {
-            match self.finish_job(result) {
-                Some(waiting) => self.finished.push(waiting),
-                None => self.jobs_running = self.jobs_running.saturating_sub(1),
+    /// Does `work` with `path` in the background. The status bar says `doing` until it is done.
+    fn start_job(
+        &mut self,
+        kind: JobKind,
+        path: PathBuf,
+        doing: String,
+        ctx: &egui::Context,
+        work: impl FnOnce(&Path) -> Outcome + Send + 'static,
+    ) {
+        let name = if kind == JobKind::Export { "export" } else { "delete" };
+        let target = path.clone();
+        match Task::spawn(name, ctx, move || work(&target)) {
+            Ok(task) => {
+                self.info(doing);
+                self.jobs.push(Job { kind, path, task, outcome: None });
+            }
+            Err(e) => {
+                self.finish_job(kind, &path, &Err(e.to_string()));
             }
         }
     }
 
-    /// Shows what a background job did. Gives the result back if it has to wait: the treemap or
-    /// an export can be reading the tree, which can't change meanwhile. (Changing a copy instead
+    /// Shows what the jobs that have ended did, except those that have to wait.
+    pub(super) fn poll_jobs(&mut self) {
+        for mut job in std::mem::take(&mut self.jobs) {
+            let ended = || job.task.poll().map(|result| result.unwrap_or_else(|_| Err("it stopped unexpectedly".into())));
+            job.outcome = job.outcome.take().or_else(ended);
+            let finished = job.outcome.as_ref().is_some_and(|outcome| self.finish_job(job.kind, &job.path, outcome));
+            if !finished {
+                self.jobs.push(job);
+            }
+        }
+    }
+
+    /// Shows what a background job did. Returns `false` if that has to wait: the treemap or an
+    /// export can be reading the tree, which can't change meanwhile. (Changing a copy instead
     /// would take the window far longer than they need.)
-    pub(super) fn finish_job(&mut self, result: JobResult) -> Option<JobResult> {
-        match result {
-            JobResult::Exported { path, result: Ok(()) } => self.info(format!("Exported to {}", path.display())),
-            JobResult::Exported { path, result: Err(e) } => self.error(format!("Export to {} failed: {e}", path.display())),
-            JobResult::Deleted { path, result: Err(e), .. } => self.error(format!("Could not delete {}: {e}", path.display())),
-            JobResult::Deleted { epoch, node, path, result: Ok(()) } => {
+    pub(super) fn finish_job(&mut self, kind: JobKind, path: &Path, outcome: &Outcome) -> bool {
+        match (kind, outcome) {
+            (JobKind::Export, Ok(())) => self.info(format!("Exported to {}", path.display())),
+            (JobKind::Export, Err(e)) => self.error(format!("Export to {} failed: {e}", path.display())),
+            (JobKind::Delete { .. }, Err(e)) => self.error(format!("Could not delete {}: {e}", path.display())),
+            (JobKind::Delete { epoch, node }, Ok(())) => {
                 if let Some(l) = self.loaded.as_mut().filter(|_| epoch == self.epoch) {
-                    let Some(tree) = Arc::get_mut(&mut l.tree) else {
-                        return Some(JobResult::Deleted { epoch, node, path, result: Ok(()) });
-                    };
+                    let Some(tree) = Arc::get_mut(&mut l.tree) else { return false };
                     if tree.is_reachable(node) {
                         let parent = tree.node(node).parent;
                         tree.remove(node);
@@ -75,30 +109,16 @@ impl App {
                 self.info(format!("Moved {} to the {TRASH}", path.display()));
             }
         }
-        None
+        true
     }
 
     /// Writes the tree on screen to `path`.
     pub(super) fn export(&mut self, format: ExportFormat, path: PathBuf, ctx: &egui::Context) {
         let Some(l) = &self.loaded else { return };
         let tree = l.tree.clone();
-        let tx = self.jobs_tx.clone();
-        let ctx2 = ctx.clone();
-        self.jobs_running += 1;
-        self.info(format!("Exporting to {}…", path.display()));
-        std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<()> {
-                let out = std::io::BufWriter::new(std::fs::File::create(&path)?);
-                match format {
-                    ExportFormat::Csv => crate::export::write_csv(&tree, tree.root(), None, out),
-                    ExportFormat::Json => crate::export::write_json(&tree, tree.root(), None, out),
-                }
-            })()
-            .map_err(|e| format!("{e:#}"));
-            // A delete may be waiting for the tree: let go of it before saying so.
-            drop(tree);
-            let _ = tx.send(JobResult::Exported { path, result });
-            ctx2.request_repaint();
+        self.start_export(path, ctx, move |out| match format {
+            ExportFormat::Csv => export::write_csv(&tree, tree.root(), None, out),
+            ExportFormat::Json => export::write_json(&tree, tree.root(), None, out),
         });
     }
 
@@ -106,17 +126,19 @@ impl App {
     pub(super) fn export_diff(&mut self, path: PathBuf, ctx: &egui::Context) {
         let Some(c) = &self.compared else { return };
         let diff = c.diff.clone();
-        let tx = self.jobs_tx.clone();
-        let ctx2 = ctx.clone();
-        self.jobs_running += 1;
-        self.info(format!("Exporting to {}…", path.display()));
-        std::thread::spawn(move || {
-            let result = std::fs::File::create(&path)
-                .map_err(anyhow::Error::from)
-                .and_then(|file| crate::export::write_diff_csv(&diff, std::io::BufWriter::new(file)))
-                .map_err(|e| format!("{e:#}"));
-            let _ = tx.send(JobResult::Exported { path, result });
-            ctx2.request_repaint();
+        self.start_export(path, ctx, move |out| export::write_diff_csv(&diff, out));
+    }
+
+    fn start_export(
+        &mut self,
+        path: PathBuf,
+        ctx: &egui::Context,
+        write: impl FnOnce(BufWriter<File>) -> anyhow::Result<()> + Send + 'static,
+    ) {
+        let doing = format!("Exporting to {}…", path.display());
+        self.start_job(JobKind::Export, path, doing, ctx, |path| {
+            let written = File::create(path).map_err(anyhow::Error::from).and_then(|file| write(BufWriter::new(file)));
+            written.map_err(|e| format!("{e:#}"))
         });
     }
 

@@ -2,6 +2,8 @@
 name = "rust-dirstat"
 version = "0.7.2"
 edition = "2024"
+# What eframe 0.37 needs.
+rust-version = "1.95"
 description = "WinDirStat-style disk usage analyzer with a cushion treemap and a fast NTFS MFT scanner"
 license = "MIT"
 

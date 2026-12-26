@@ -712,6 +712,11 @@ impl Tree {
         self.path_under(&self.root_path, id).filter(|p| !p.as_os_str().is_empty())
     }
 
+    /// The path of a node, or its name if it has none, to show it.
+    pub fn path_or_name(&self, id: NodeId) -> String {
+        self.path_of(id).map_or_else(|| self.node(id).name().to_string(), |path| path.display().to_string())
+    }
+
     /// The path of a node below `base` instead of the tree's own root path (an empty `base`
     /// gives the path relative to the root), or `None` inside a synthetic `NO_PATH` group.
     pub fn path_under(&self, base: &Path, id: NodeId) -> Option<PathBuf> {
@@ -1057,6 +1062,7 @@ mod tests {
         t.finalize();
         assert_eq!(t.path_of(mft).unwrap(), Path::new("C:\\").join("$MFT"));
         assert_eq!(t.path_of(lost), None);
+        assert_eq!((t.path_or_name(root).as_str(), t.path_or_name(lost).as_str()), ("C:\\", t.node(lost).name()));
         assert_eq!(t.path_of(root).unwrap(), PathBuf::from("C:\\"));
     }
 

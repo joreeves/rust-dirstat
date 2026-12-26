@@ -172,7 +172,7 @@ cargo build --release
 # binary: target\release\rust-dirstat.exe (target/release/rust-dirstat on Linux)
 ```
 
-Requires Rust 1.88+ (edition 2024), and on Linux a C compiler such as gcc. Windows and Linux are built and tested for every change. The MFT scanner is Windows-only.
+Requires Rust 1.95+ (edition 2024), and on Linux a C compiler such as gcc. Windows and Linux are built and tested for every change. The MFT scanner is Windows-only.
 
 ## Tests
 
@@ -244,7 +244,7 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/diff.rs` | Comparing two scans: matches the trees by path into one tree sized by the bytes that differ, with per-item left/right sizes and status |
 | `src/export.rs`, `src/cli.rs` | CSV/JSON writers and the text reports |
 | `src/update.rs` | Update check against the latest GitHub release; downloads and starts its installer |
-| `src/platform.rs`, `src/platform/linux.rs` | What differs between Windows and Linux: drives and mount points, admin rights, opening files, and the names for things |
+| `src/platform.rs`, `src/platform/windows.rs`, `src/platform/linux.rs` | What differs between Windows and Linux: drives and mount points, admin rights, opening files, and the names for things |
 | `installer/rust-dirstat.iss` | Inno Setup script for the installer |
 | `assets/` | App icon: `icon.svg` (with `icon-small.svg` for 16–24 px) is the source; `rust-dirstat.ico` and `icon-256.png` are generated from it by `cargo run --example make_icon` |
 | `build.rs` | Embeds the icon and version details in `rust-dirstat.exe` |
