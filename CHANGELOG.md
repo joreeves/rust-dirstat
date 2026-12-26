@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
 ### Fixed
 
 - While a dialog or menu is open, keys no longer reach the tree behind it. In the question whether
@@ -246,7 +248,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/joreeves/rust-dirstat/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/joreeves/rust-dirstat/compare/v0.6.8...v0.7.0
 [0.6.8]: https://github.com/joreeves/rust-dirstat/compare/v0.6.7...v0.6.8
 [0.6.7]: https://github.com/joreeves/rust-dirstat/compare/v0.6.6...v0.6.7
