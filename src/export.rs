@@ -4,7 +4,6 @@ use std::io::Write;
 use std::path::MAIN_SEPARATOR;
 
 use serde::Serialize;
-use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 
 use crate::diff::{Diff, Side};
 use crate::model::{NodeId, Tree, flags};
@@ -94,79 +93,65 @@ pub fn write_diff_csv<W: Write>(diff: &Diff, out: W) -> anyhow::Result<()> {
 }
 
 /// Writes the tree under `from` as nested JSON, down to `max_depth`.
-pub fn write_json<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>, out: W) -> anyhow::Result<()> {
-    let doc = JsonDoc { tree, from, max_depth };
-    let mut ser = serde_json::Serializer::new(out);
-    doc.serialize(&mut ser)?;
+pub fn write_json<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>, mut out: W) -> anyhow::Result<()> {
+    let info = &tree.info;
+    let root = tree.path_of(from).map(|p| p.display().to_string());
+    json_field(&mut out, "{", "root", &root)?;
+    json_field(&mut out, ",", "method", info.method)?;
+    json_field(&mut out, ",", "note", &info.note)?;
+    json_field(&mut out, ",", "elapsed_ms", &(info.elapsed.as_millis() as u64))?;
+    out.write_all(b",\"tree\":")?;
+
+    // The lists that are being written, one inside the other, each with what is still to come.
+    // (A function that calls itself for every level would run out of stack in a deep tree.)
+    let top = [from];
+    let mut open = vec![top.iter()];
+    let mut first = true;
+    while let Some(list) = open.last_mut() {
+        let Some(&id) = list.next() else {
+            open.pop();
+            if !open.is_empty() {
+                out.write_all(b"]}")?;
+            }
+            first = false;
+            continue;
+        };
+        if !first {
+            out.write_all(b",")?;
+        }
+        let n = tree.node(id);
+        json_field(&mut out, "{", "name", n.name())?;
+        json_field(&mut out, ",", "type", kind(tree, id))?;
+        json_field(&mut out, ",", "size", &n.size)?;
+        if n.is_dir() {
+            json_field(&mut out, ",", "files", &n.files)?;
+            json_field(&mut out, ",", "folders", &n.dirs)?;
+            if n.is_unreadable() {
+                json_field(&mut out, ",", "unreadable", &true)?;
+            }
+        } else if n.is_file() {
+            json_field(&mut out, ",", "extension", extension(tree, id))?;
+        }
+        let depth = open.len() - 1;
+        first = !n.children.is_empty() && max_depth.is_none_or(|max| depth < max);
+        if first {
+            out.write_all(b",\"children\":[")?;
+            open.push(n.children.iter());
+        } else {
+            out.write_all(b"}")?;
+        }
+    }
+    out.write_all(b"}")?;
     // The end of it can still be in `out`'s buffer, and dropping that would hide an error.
-    ser.into_inner().flush()?;
+    out.flush()?;
     Ok(())
 }
 
-struct JsonDoc<'a> {
-    tree: &'a Tree,
-    from: NodeId,
-    max_depth: Option<usize>,
-}
-
-impl Serialize for JsonDoc<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let info = &self.tree.info;
-        let mut m = s.serialize_map(None)?;
-        let root = self.tree.path_of(self.from).map(|p| p.display().to_string());
-        m.serialize_entry("root", &root)?;
-        m.serialize_entry("method", info.method)?;
-        m.serialize_entry("note", &info.note)?;
-        m.serialize_entry("elapsed_ms", &(info.elapsed.as_millis() as u64))?;
-        m.serialize_entry("tree", &JsonNode { tree: self.tree, id: self.from, depth_left: self.max_depth })?;
-        m.end()
-    }
-}
-
-struct JsonNode<'a> {
-    tree: &'a Tree,
-    id: NodeId,
-    depth_left: Option<usize>,
-}
-
-impl Serialize for JsonNode<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let n = self.tree.node(self.id);
-        let mut m = s.serialize_map(None)?;
-        m.serialize_entry("name", n.name())?;
-        m.serialize_entry("type", kind(self.tree, self.id))?;
-        m.serialize_entry("size", &n.size)?;
-        if n.is_dir() {
-            m.serialize_entry("files", &n.files)?;
-            m.serialize_entry("folders", &n.dirs)?;
-            if n.is_unreadable() {
-                m.serialize_entry("unreadable", &true)?;
-            }
-            if !n.children.is_empty() && self.depth_left != Some(0) {
-                m.serialize_entry("children", &JsonChildren { tree: self.tree, id: self.id, depth_left: self.depth_left.map(|d| d - 1) })?;
-            }
-        } else if n.is_file() {
-            m.serialize_entry("extension", extension(self.tree, self.id))?;
-        }
-        m.end()
-    }
-}
-
-struct JsonChildren<'a> {
-    tree: &'a Tree,
-    id: NodeId,
-    depth_left: Option<usize>,
-}
-
-impl Serialize for JsonChildren<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let children = self.tree.node(self.id).children;
-        let mut seq = s.serialize_seq(Some(children.len()))?;
-        for &c in children {
-            seq.serialize_element(&JsonNode { tree: self.tree, id: c, depth_left: self.depth_left })?;
-        }
-        seq.end()
-    }
+/// Writes `before`, which opens an object or continues it, and then one field.
+fn json_field<T: Serialize + ?Sized>(mut out: impl Write, before: &str, name: &str, value: &T) -> anyhow::Result<()> {
+    write!(out, "{before}\"{name}\":")?;
+    serde_json::to_writer(out, value)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -272,6 +257,43 @@ mod tests {
         assert!(write_csv(&t, t.root(), None, full()).is_err());
         assert!(write_diff_csv(&Diff::new(&t, &t), full()).is_err());
         assert!(write_json(&t, t.root(), None, full()).is_err());
+    }
+
+    #[test]
+    fn json_is_written_exactly_like_this() {
+        let file = |n: &str, s: u64| ScanNode { name: n.into(), size: s, flags: 0, children: vec![] };
+        let dir = |n: &str, f: u8, children| ScanNode { name: n.into(), size: 0, flags: flags::DIR | f, children };
+        let link = ScanNode { name: "link".into(), size: 0, flags: flags::LINK, children: vec![] };
+        let children = vec![dir("a", 0, vec![dir("b", 0, vec![file("\"q\".TXT", 7)]), file("c", 5)]), dir("no", flags::UNREADABLE, vec![]), link];
+        let t = Tree::from_scan("/data", dir("data", 0, children));
+        let json = |depth| {
+            let mut out = Vec::new();
+            write_json(&t, t.root(), depth, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let head = r#"{"root":"/data","method":"","note":null,"elapsed_ms":0,"tree":{"name":"/data","type":"dir","size":12,"files":2,"folders":3"#;
+        let a = r#"{"name":"a","type":"dir","size":12,"files":2,"folders":1"#;
+        let b = r#"{"name":"b","type":"dir","size":7,"files":1,"folders":0"#;
+        let q = r#"{"name":"\"q\".TXT","type":"file","size":7,"extension":"txt"}"#;
+        let c = r#"{"name":"c","type":"file","size":5,"extension":""}"#;
+        let rest = r#"{"name":"link","type":"link","size":0},{"name":"no","type":"dir","size":0,"files":0,"folders":0,"unreadable":true}"#;
+        assert_eq!(json(None), format!(r#"{head},"children":[{a},"children":[{b},"children":[{q}]}},{c}]}},{rest}]}}}}"#));
+        assert_eq!(json(Some(1)), format!(r#"{head},"children":[{a}}},{rest}]}}}}"#));
+        assert_eq!(json(Some(0)), format!("{head}}}}}"));
+    }
+
+    #[test]
+    fn a_very_deep_tree_can_be_exported() {
+        let mut t = Tree::new("/data");
+        let mut at = t.root();
+        for _ in 0..20_000 {
+            at = t.add_child(at, "d", 0, flags::DIR);
+        }
+        t.add_child(at, "f", 5, 0);
+        t.finalize();
+        let mut out = Vec::new();
+        write_json(&t, t.root(), None, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap().matches(r#""name":"d","type":"dir","size":5"#).count(), 20_000);
     }
 
     #[test]

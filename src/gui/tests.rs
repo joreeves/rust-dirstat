@@ -168,6 +168,7 @@ fn render_welcome() {
         .allow_missing_glyphs()
         .wgpu()
         .build_eframe(|cc| App::new(cc, Vec::new(), Method::Auto));
+    wait(&mut h, "the list of drives", |app| app.drives_task.is_none());
     h.run_steps(3);
     let first = h.state().drives.first().map(|d| d.root.clone());
     if let Some(root) = first {
@@ -189,6 +190,7 @@ fn welcome_screen_offers_drives_and_folder_picker() {
         .allow_missing_glyphs()
         // Walk, so an elevated run (CI) does not start a raw-volume MFT read of a real drive.
         .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
+    wait(&mut h, "the list of drives", |app| app.drives_task.is_none());
     h.run_steps(3);
     assert!(h.state().loaded.is_none() && h.state().scan.is_none());
     h.get_by_label(crate::APP_NAME);
@@ -255,7 +257,7 @@ fn an_installed_copy_offers_to_update_itself() {
         .with_accessibility_check(false)
         .allow_missing_glyphs()
         .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
-    h.state_mut().installed = true;
+    h.state_mut().installed = Installed::Yes;
     // Nothing listens on port 9 here, so the download fails straight away (tests never download).
     let installer = update::Asset {
         name: "rust-dirstat-v9.0.0-windows-x64-setup.exe".into(),
@@ -470,6 +472,8 @@ fn frame_cost() {
 
 /// Two temp folders stand in for drives so the test does not depend on the machine.
 fn fake_drives(h: &mut Harness<'_, App>, roots: &[&Path]) {
+    // The list that is being read for the start of the app must not replace these.
+    h.state_mut().drives_task = None;
     h.state_mut().drives = roots
         .iter()
         .map(|r| DriveInfo { root: r.to_path_buf(), filesystem: "NTFS".into(), total: 10_000_000, free: 1_000_000 })
@@ -615,8 +619,9 @@ fn treemap_click_selects_and_reveals_in_tree() {
     assert_eq!(view(h.state()).selected, Some(nested));
     // Its folders were expanded so the row is visible.
     h.get_by_label("📄 nested.dat");
-    let status = format!("nested.dat  ({})", format_size(250_000));
-    h.get_by_label_contains(&status);
+    let path = tree(h.state()).path_of(nested).unwrap();
+    h.get_by_label(&path.display().to_string());
+    h.get_by_label(&format!("({})", format_size(250_000)));
 }
 
 #[test]
@@ -749,6 +754,177 @@ fn delete_key_opens_confirmation_and_cancel_keeps_file() {
     assert!(fx.root.join("small.txt").exists());
 }
 
+/// Otherwise Enter would open the file that is about to be deleted.
+#[test]
+fn keys_do_not_reach_the_tree_behind_a_dialog_or_menu() {
+    let fx = fixture();
+    let mut h = start(&fx.root);
+    let press_all = |h: &mut Harness<'_, App>| {
+        let before = (view(h.state()).selected, view(h.state()).expanded.clone());
+        for key in [Key::Enter, Key::ArrowDown, Key::ArrowRight, Key::End] {
+            h.key_press(key);
+            h.run_steps(2);
+            assert_eq!((view(h.state()).selected, view(h.state()).expanded.clone()), before, "{key:?}");
+        }
+    };
+    h.get_by_label("📁 alpha_dir").click();
+    h.step();
+    // Also in the very first frame that shows the dialog.
+    h.key_press(Key::Delete);
+    h.step();
+    assert!(h.state().confirm_delete.is_some());
+    press_all(&mut h);
+    assert!(h.state().confirm_delete.is_some(), "no key but Escape answers the question");
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().confirm_delete.is_none());
+
+    h.get_by_label("↔ Compare…").click();
+    h.run_steps(4);
+    press_all(&mut h);
+    h.get_by_label("Cancel").click();
+    h.run_steps(2);
+
+    h.get_by_label("📁 alpha_dir").click_secondary();
+    h.run_steps(2);
+    h.get_by_label("Copy path");
+    press_all(&mut h);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+
+    // And then they work again.
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    assert!(view(h.state()).expanded.contains(&node_named(h.state(), "alpha_dir")));
+}
+
+#[test]
+fn a_whole_drive_cannot_be_deleted_with_the_delete_key() {
+    use crate::model::{Entry, flags};
+    let drive = if cfg!(windows) { "D:\\" } else { "/" };
+    let mut t = Tree::virtual_root("both");
+    let root = t.root();
+    let entry = |name: &str, size, flags| Entry { name: name.into(), size, flags };
+    let first = t.add_listing(root, false, [entry(drive, 0, flags::DIR), entry("<Orphaned>", 0, flags::DIR | flags::NO_PATH)]);
+    let file = t.add_listing(first, false, [entry("a.txt", 5, 0)]);
+    t.settle();
+    t.sort_exts();
+    let orphaned = NodeId(first.0 + 1);
+    let mut h = start_with_tree(t);
+    for (id, asks) in [(root, false), (first, false), (orphaned, false), (file, true)] {
+        let shown = tree_of(&h);
+        h.state_mut().loaded.as_mut().unwrap().view.reveal(&shown, id);
+        drop(shown);
+        h.step();
+        h.key_press(Key::Delete);
+        h.run_steps(2);
+        assert_eq!(h.state().confirm_delete, asks.then_some(id), "{:?}", tree(h.state()).node(id).name());
+    }
+}
+
+/// The tree on screen, held on to.
+fn tree_of(h: &Harness<'_, App>) -> Arc<Tree> {
+    h.state().loaded.as_ref().unwrap().tree.clone()
+}
+
+#[test]
+fn drives_are_read_again_when_the_window_gets_the_focus() {
+    let fx = fixture();
+    let mut h = idle_harness();
+    wait(&mut h, "the list of drives", |app| app.drives_task.is_none());
+    let real: Vec<PathBuf> = h.state().drives.iter().map(|d| d.root.clone()).collect();
+    assert!(!real.is_empty());
+
+    // As if this one had been unplugged, and the others plugged in, since the list was read.
+    fake_drives(&mut h, &[&fx.root]);
+    h.state_mut().selected_drives.insert(fx.root.clone());
+    h.run_steps(3);
+    assert_eq!(h.state().drives.len(), 1, "nothing has asked for a new list");
+    h.event(Event::WindowFocused(true));
+    h.step();
+    wait(&mut h, "the new list of drives", |app| app.drives_task.is_none());
+    assert_eq!(h.state().drives.iter().map(|d| d.root.clone()).collect::<Vec<_>>(), real);
+    assert!(h.state().selected_drives.is_empty(), "a drive that has gone can't be scanned");
+}
+
+/// A long path must not push the message and the rest of the bar out of the window.
+#[test]
+fn the_status_bar_keeps_a_long_path_short() {
+    use crate::model::{Entry, flags};
+    let entry = |name: String, size, flags| Entry { name, size, flags };
+    let mut t = Tree::new(if cfg!(windows) { "D:\\data" } else { "/data" });
+    let mut at = t.root();
+    for i in 0..12 {
+        at = t.add_listing(at, false, [entry(format!("a folder with a long name, number {i}"), 0, flags::DIR)]);
+    }
+    let file = t.add_listing(at, false, [entry("file.bin".into(), 5_000, 0)]);
+    t.settle();
+    t.sort_exts();
+    let mut h = start_with_tree(t);
+    h.set_size(egui::vec2(1000.0, 600.0));
+    let shown = tree_of(&h);
+    h.state_mut().loaded.as_mut().unwrap().view.reveal(&shown, file);
+    let path = shown.path_of(file).unwrap().display().to_string();
+    drop(shown);
+    for message in ["Copied".to_string(), format!("Copied {path}")] {
+        h.state_mut().info(message.clone());
+        h.run_steps(3);
+        let user = if h.state().elevated { "Administrator" } else { "Standard user" };
+        let user = if cfg!(windows) || !h.state().elevated { user } else { "root" };
+        // From left to right, each one ends before the next begins, and all are in the window.
+        let mut end = 0.0;
+        for label in [&path, "(4.88 KiB)", &message, user] {
+            let rect = h.get_by_label(label).rect();
+            assert!(rect.left() >= end && rect.width() > 5.0, "{label:?} is at {rect:?}, after {end}");
+            end = rect.right();
+        }
+        assert!(end <= 1000.0, "the bar ends at {end}");
+    }
+}
+
+/// Gives the app a turn the way eframe does while the window is minimized: there is no frame.
+fn turn_while_minimized(h: &mut Harness<'_, App>) {
+    let mut input = egui::RawInput::default();
+    input.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(true);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest()));
+}
+
+#[test]
+fn a_scan_goes_on_while_the_window_is_minimized() {
+    let mut h = idle_harness();
+    let (tx, _progress) = played_scan(&mut h, "D:\\");
+    found_root(&tx, "D:\\");
+    found_listing(&tx, 0, 1, vec![dir_entry("Videos"), file_entry("a.txt", 5)]);
+    turn_while_minimized(&mut h);
+    assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 5);
+    found_listing(&tx, 1, 2, vec![file_entry("b.mp4", 90)]);
+    let _ = tx.send(ScanMessage::Finished(Ok(())));
+    turn_while_minimized(&mut h);
+    assert!(h.state().scan.is_none(), "the scan is over");
+    assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 95);
+    h.run_steps(3);
+    h.get_by_label("📁 Videos");
+}
+
+#[test]
+fn a_task_says_when_it_is_done_and_when_it_crashed() {
+    let ctx = egui::Context::default();
+    let end = |task: Task<u32>| {
+        let start = Instant::now();
+        loop {
+            if let Some(result) = task.poll() {
+                return result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert_eq!(end(Task::spawn("fine", &ctx, || 5).unwrap()), Ok(5));
+    assert_eq!(end(Task::spawn("crash", &ctx, || panic!("meant to happen")).unwrap()), Err(super::task::Crashed));
+}
+
 /// Moving a mounted disk to the trash would copy everything on it and then erase it.
 #[cfg(target_os = "linux")]
 #[test]
@@ -878,6 +1054,7 @@ fn compare_two_folders_from_the_dialog() {
     let dialog = h.state().compare_dialog.as_ref().expect("dialog open");
     assert_eq!(dialog.left, a.root.display().to_string());
     assert_eq!(dialog.right, b.root.display().to_string());
+    wait_until_comparable(&mut h);
     h.get_by_label("Compare").click();
     h.step();
     assert!(h.state().compare_job.is_some());
@@ -916,7 +1093,8 @@ fn compare_two_folders_from_the_dialog() {
     let pos = h.state().treemap.tile_center(&compared(h.state()).diff.tree, extra).expect("extra.iso tile");
     click_at(&mut h, pos, PointerButton::Primary);
     assert_eq!(compared(h.state()).view.selected, Some(extra));
-    h.get_by_label_contains(&format!("extra.iso  (left —, right {})", format_size(500_000)));
+    h.get_by_label("extra.iso");
+    h.get_by_label(&format!("(left —, right {})", format_size(500_000)));
 
     // The right-click menu works per side: extra.iso is only on the right.
     h.get_by_label("📄 extra.iso").click_secondary();
@@ -947,6 +1125,70 @@ fn compare_two_folders_from_the_dialog() {
     assert!(h.state().compared.is_none());
 }
 
+/// Waits until the Compare dialog says `text` about the two locations.
+fn wait_for_label(h: &mut Harness<'_, App>, text: &str) {
+    let start = Instant::now();
+    while h.query_by_label(text).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(30), "the dialog never said {text:?}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until the Compare dialog has found nothing wrong with the two locations.
+fn wait_until_comparable(h: &mut Harness<'_, App>) {
+    let start = Instant::now();
+    while is_disabled(h.get_by_label("Compare")) {
+        assert!(start.elapsed() < Duration::from_secs(30), "the locations can't be compared");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A server can take seconds to answer. The window goes on meanwhile, and what comes back for a
+/// text that has changed since doesn't count.
+#[test]
+fn compare_dialog_does_not_wait_for_a_slow_location() {
+    let (a, b) = differing_fixtures();
+    let mut h = idle_harness();
+    fake_drives(&mut h, &[&a.root, &b.root]);
+    h.get_by_label("↔ Compare…").click();
+    h.run_steps(4);
+    wait_until_comparable(&mut h);
+    // Once it is known, it isn't asked again for every frame.
+    for _ in 0..20 {
+        h.step();
+        assert!(h.state().compare_dialog.as_ref().unwrap().check.task.is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Back from another program it is asked again. Until then the last answer counts, so that a
+    // click on the button that also brings the window to the front isn't lost.
+    h.event(Event::WindowFocused(true));
+    h.run_steps(2);
+    assert!(!is_disabled(h.get_by_label("Compare")));
+    fs::remove_dir_all(&b.root).unwrap();
+    h.event(Event::WindowFocused(true));
+    wait_for_label(&mut h, "The right location isn't a drive or folder.");
+
+    let slow = "\\\\slow-server\\share".to_string();
+    h.state_mut().compare_dialog.as_mut().unwrap().right = slow;
+    h.step();
+    let (answer, task) = Task::played();
+    h.state_mut().compare_dialog.as_mut().unwrap().check.task = Some(task);
+    h.run_steps(10);
+    h.get_by_label("Checking the locations…");
+    assert!(is_disabled(h.get_by_label("Compare")));
+
+    // The user gives up on that one. Its answer, when it comes, is about another text.
+    h.state_mut().compare_dialog.as_mut().unwrap().right = a.root.join("missing").display().to_string();
+    h.step();
+    let _ = answer.send(Ok(()));
+    h.run_steps(2);
+    assert!(is_disabled(h.get_by_label("Compare")));
+    wait_for_label(&mut h, "The right location isn't a drive or folder.");
+}
+
 #[test]
 fn compare_dialog_checks_the_locations() {
     let (a, _) = differing_fixtures();
@@ -964,20 +1206,19 @@ fn compare_dialog_checks_the_locations() {
     dialog.left = same.clone();
     // The same folder, written differently.
     dialog.right = format!("{}{}", if IGNORES_CASE { same.to_uppercase() } else { same.clone() }, std::path::MAIN_SEPARATOR);
-    h.run_steps(2);
-    h.get_by_label("Choose two different locations.");
+    wait_for_label(&mut h, "Choose two different locations.");
     h.get_by_label("Compare").click();
     h.run_steps(2);
     assert!(h.state().compare_job.is_none(), "nothing to compare");
 
     h.state_mut().compare_dialog.as_mut().unwrap().right = a.root.join("missing").display().to_string();
-    h.run_steps(2);
-    h.get_by_label("The right location isn't a drive or folder.");
+    wait_for_label(&mut h, "The right location isn't a drive or folder.");
 
     h.state_mut().compare_dialog.as_mut().unwrap().right = a.root.display().to_string();
     h.run_steps(2);
     h.get_by_label("⇄ Swap sides").click();
     h.run_steps(2);
+    wait_until_comparable(&mut h);
     let dialog = h.state().compare_dialog.as_ref().unwrap();
     assert_eq!((dialog.left.as_str(), dialog.right.as_str()), (a.root.display().to_string().as_str(), same.as_str()));
     assert!(!is_disabled(h.get_by_label("Compare")));
@@ -1031,6 +1272,7 @@ fn render_compare() {
     h.get_by_label("↔ Compare…").click();
     h.run_steps(4);
     h.render().unwrap().save(out.join("compare-dialog.png")).unwrap();
+    wait_until_comparable(&mut h);
     h.get_by_label("Compare").click();
     h.step();
     wait(&mut h, "comparison", |app| app.compared.is_some() && app.treemap.is_current());
@@ -1660,6 +1902,7 @@ fn the_comparison_table_has_the_same_column_lines() {
     fake_drives(&mut h, &[&a.root, &b.root]);
     h.get_by_label("↔ Compare…").click();
     h.run_steps(4);
+    wait_until_comparable(&mut h);
     h.get_by_label("Compare").click();
     h.step();
     wait(&mut h, "comparison", |app| app.compared.is_some() && app.treemap.is_current());

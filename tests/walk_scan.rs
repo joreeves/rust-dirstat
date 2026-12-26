@@ -320,3 +320,53 @@ fn a_big_folder_arrives_in_parts() {
     let plain = scan::scan_many(&paths, Method::Walk, &Progress::new()).unwrap();
     assert_eq!(outline(&tree), outline(&plain));
 }
+
+/// Backup programs that follow their own links leave chains of folders like this one behind.
+#[test]
+fn a_deep_chain_of_folders_does_not_use_up_the_stack() {
+    const PIECES: u32 = 12;
+    const LEVELS: u32 = 25;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    let chain: std::path::PathBuf = (0..LEVELS).map(|_| "d").collect();
+    // Windows takes long to make a folder at a long path. So make short chains, and hang each
+    // below the end of the next one.
+    for piece in 0..PIECES {
+        let new = dir.path().join("new");
+        fs::create_dir_all(new.join(&chain)).unwrap();
+        if piece == 0 {
+            write(&new.join(&chain).join("bottom.bin"), 5);
+        } else {
+            fs::rename(root.join("d"), new.join(&chain).join("d")).unwrap();
+            fs::remove_dir(&root).unwrap();
+        }
+        fs::rename(&new, &root).unwrap();
+    }
+    // Threads with a small stack: with the usual 2 MB it would take far more levels to see
+    // whether each of them takes up a part of it.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).stack_size(256 * 1024).build().unwrap();
+    let tree = pool.install(|| scan::scan(&root, Method::Walk, &Progress::new())).unwrap();
+    let top = tree.node(tree.root());
+    assert_eq!((top.size, top.files, top.dirs, tree.info.unreadable), (5, 1, u64::from(PIECES * LEVELS), 0));
+}
+
+/// A folder that lists its files but doesn't let anyone ask for their sizes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_that_can_only_be_read_in_part_is_marked() {
+    use std::os::unix::fs::PermissionsExt;
+    if platform::is_elevated() {
+        return; // root can read everything
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked");
+    write(&locked.join("a.bin"), 100);
+    write(&dir.path().join("open").join("b.bin"), 50);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o400)).unwrap();
+    let tree = scan::scan(dir.path(), Method::Walk, &Progress::new()).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(tree.node(find(&tree, "locked").unwrap()).is_unreadable());
+    assert!(!tree.node(find(&tree, "open").unwrap()).is_unreadable());
+    assert!(find(&tree, "a.bin").is_some());
+    assert_eq!((tree.info.unreadable, tree.node(tree.root()).size), (1, 50));
+}

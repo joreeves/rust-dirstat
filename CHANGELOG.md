@@ -6,6 +6,26 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- While a dialog or menu is open, keys no longer reach the tree behind it. In the question whether
+  to move a file to the Recycle Bin, Enter used to open that file.
+- Folders nested about a thousand levels deep no longer crash rust-dirstat when it scans them or
+  exports them as JSON.
+- Typing the address of a slow or missing server in the Compare dialog no longer freezes the window.
+- The list of drives is up to date when you come back to the window: a drive plugged in after the
+  start appears, and free space is current. A slow disk no longer delays the window at the start.
+- A scan goes on in a minimized window. It used to wait until the window was opened again, and
+  what it had found took up more and more memory.
+- A long path in the status bar is shortened, instead of pushing messages and the update button out
+  of the window.
+- The Delete key no longer offers to delete a whole drive in a view of several drives. (It was
+  refused in the end.)
+- A folder that can only be read in part counts as unreadable, so that you can see that its size is
+  too low. This happens on Linux, with folders that list their files but keep the rest to themselves.
+- After **Restart as administrator** with another account, the window no longer offers to update
+  this copy: the installer would have added a second one for that account.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

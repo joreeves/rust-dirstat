@@ -81,7 +81,7 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
                     }
                     let label = ui.label(text);
                     if n.is_unreadable() {
-                        label.on_hover_text("This folder could not be read on one side (access denied?)");
+                        label.on_hover_text("This folder, or part of it, could not be read on one side (access denied?)");
                     }
                 });
                 for side in [Side::Left, Side::Right] {

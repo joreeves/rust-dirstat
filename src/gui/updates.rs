@@ -9,7 +9,8 @@ use eframe::egui::{self, Color32, RichText};
 
 use super::App;
 use super::actions::Action;
-use crate::update;
+use super::toolbar::short_label;
+use crate::update::{self, Installed};
 use crate::util::format_size;
 
 pub(super) struct UpdateJob {
@@ -104,7 +105,7 @@ impl App {
             return;
         }
         match &release.installer {
-            Some(installer) if self.installed => {
+            Some(installer) if self.installed == Installed::Yes => {
                 ui.hyperlink_to("What's new", &release.url);
                 let label = if self.update_error.is_some() { "Try again" } else { "⬆ Update" };
                 let button = ui.button(RichText::new(format!("{label} to {}", release.tag)).strong()).on_hover_text(format!(
@@ -117,16 +118,20 @@ impl App {
                     actions.push(Action::InstallUpdate);
                 }
                 if let Some(e) = &self.update_error {
-                    ui.label(RichText::new(format!("Update failed: {e}")).color(Color32::from_rgb(235, 90, 70)));
+                    let text = RichText::new(format!("Update failed: {e}")).color(Color32::from_rgb(235, 90, 70));
+                    short_label(ui, text, ui.available_width() * 0.5);
                 }
             }
             _ => {
-                let what_to_do = if !cfg!(windows) {
-                    "Download the new version from the release page."
-                } else if self.installed {
-                    "This release has no installer, so download the new version from the release page."
-                } else {
-                    "This copy wasn't installed with the installer, so download the new version from the release page."
+                let what_to_do = match self.installed {
+                    Installed::Yes => "This release has no installer, so download the new version from the release page.",
+                    Installed::ForAnotherAccount => {
+                        "Another account installed this copy. To update it, open it from there without administrator rights."
+                    }
+                    Installed::No if cfg!(windows) => {
+                        "This copy wasn't installed with the installer, so download the new version from the release page."
+                    }
+                    Installed::No => "Download the new version from the release page.",
                 };
                 ui.hyperlink_to(RichText::new(format!("⬆ Update available: {}", release.tag)).strong(), &release.url)
                     .on_hover_text(format!("You have {current}. {what_to_do}"));

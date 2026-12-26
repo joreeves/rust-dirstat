@@ -92,6 +92,7 @@ tar -xzf rust-dirstat-vX.Y.Z-linux-x64.tar.gz
 When the window opens, rust-dirstat checks for a newer release in the background. If it finds one, the status bar says so:
 - **Installed with setup.exe:** click **⬆ Update to vX.Y.Z**. The app downloads the new installer and closes. The installer then upgrades in place, keeping your options (such as the PATH entry), and opens the app again. **What's new** opens the release notes.
 - **Portable copy (from the zip), or on Linux:** **⬆ Update available: vX.Y.Z** opens the release page, where you download the new version.
+- **Restarted as administrator with another account:** you get the same link, because the installer updates the copy of the account it runs as. Open rust-dirstat normally to update it.
 
 Also:
 - **What the check sends:** one request to `api.github.com`, carrying only the app's name and version. Nothing is downloaded until you click **Update**.
@@ -107,6 +108,7 @@ Run `rust-dirstat.exe` (`rust-dirstat` on Linux) to open the window.
 - **Combined view:** several drives appear side by side under one root (`C:\ + D:\`). A drive that can't be scanned is skipped, and the status bar says why.
 - **Rescan** scans the same drives or folder again.
 - **Fast scan** (Windows)**:** click **Restart as administrator** to use the MFT scan.
+- **Drives you plug in later** are in the list when you come back to the window.
 - **Drives on Linux** are the mounted local disks: `/`, and for example `/home` or a USB stick if they are separate. For a network share, use **Open folder…**.
 
 While a scan walks the folders, what it has found so far is already on screen, and the tree, the file types and the treemap keep growing until it is done:
@@ -235,6 +237,7 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |
 | `src/gui/` | eframe app. `mod.rs` holds its state and puts each frame together |
 | `src/gui/scan_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, comparisons, deletes and exports, updating the app, and file dialogs |
+| `src/gui/task.rs` | Runs a piece of work on a thread and hands its result to a later frame |
 | `src/gui/toolbar.rs`, `screens.rs` | The toolbar and status bar; the welcome and progress screens |
 | `src/gui/tree_view.rs`, `ext_view.rs`, `diff_view.rs`, `columns.rs` | The tables: the tree, the file types and a comparison. `columns.rs` sizes their columns and moves the lines between them |
 | `src/gui/treemap_view.rs` | The treemap panel, which is rendered on a background thread and uploaded as a texture |

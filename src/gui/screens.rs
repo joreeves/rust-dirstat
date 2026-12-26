@@ -75,6 +75,9 @@ impl App {
                     });
                     ui.add_space(8.0);
                 }
+                if self.drives.is_empty() && self.drives_task.is_some() {
+                    ui.weak("Looking for drives…");
+                }
                 ui.add_space(4.0);
                 self.multi_drive_buttons(ui, actions);
                 ui.add_space(8.0);
