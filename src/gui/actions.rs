@@ -25,6 +25,7 @@ pub enum Action {
     ChooseFolder,
     CancelScan,
     SetMethod(Method),
+    OpenSettings,
     Elevate,
     /// Download and install the newer release, then reopen.
     InstallUpdate,

@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
+use rayon::{Scope, ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder};
 
 use super::{Cancelled, Event, Feed, LISTING_CHUNK, Listing, Progress};
 use crate::model::{Entry, flags};
@@ -19,32 +19,38 @@ use crate::platform;
 /// not faster: they get in each other's way inside the system.
 const LOCAL_THREADS: usize = 8;
 
+/// How many threads a walk starts to read a local disk, or a folder on a server.
+pub fn automatic_threads(on_network: bool) -> usize {
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // A server takes long to answer but can answer many at once, so there more threads help.
+    if on_network { all } else { all.min(LOCAL_THREADS) }
+}
+
+/// Starts `threads` threads to scan with.
+pub(super) fn start_threads(threads: usize) -> Result<ThreadPool, ThreadPoolBuildError> {
+    ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("scan-{i}")).build()
+}
+
 /// Walks `root` as location number `part`, sending each folder's contents to `feed` as soon
 /// as it has been read.
 ///
 /// It starts threads of its own for that, unless it is called on a thread of a rayon pool: then
-/// it uses that pool.
+/// it uses that pool. (That's what [`super::with_threads`] does.)
 pub fn walk(root: &Path, part: usize, progress: &Progress, feed: &Feed) -> Result<(), Cancelled> {
     let key = feed.root(part, root);
     let walk = Walk { mounts: platform::mount_points(), progress, feed };
     let read = || rayon::scope(|scope| walk.folder(scope, root, key));
-    let own_threads = if rayon::current_thread_index().is_none() { threads_for(root) } else { None };
+    let own_threads = if rayon::current_thread_index().is_none() {
+        start_threads(automatic_threads(platform::is_on_network(root))).ok()
+    } else {
+        None
+    };
     match own_threads {
         Some(threads) => threads.install(read),
+        // (Also if they couldn't be started. Then the ones rayon shares have to do.)
         None => read(),
     }
     if progress.is_cancelled() { Err(Cancelled) } else { Ok(()) }
-}
-
-/// The threads to read `root` with. (`None` if they couldn't be started; then the ones rayon
-/// shares have to do.)
-fn threads_for(root: &Path) -> Option<ThreadPool> {
-    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // A server takes long to answer but can answer many at once, so there more threads help.
-    if !platform::is_on_network(root) {
-        threads = threads.min(LOCAL_THREADS);
-    }
-    ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("scan-{i}")).build().ok()
 }
 
 struct Walk<'a> {
@@ -154,7 +160,7 @@ mod tests {
     #[test]
     fn a_local_disk_is_read_with_a_few_threads_and_a_server_with_all() {
         let all = std::thread::available_parallelism().unwrap().get();
-        let threads = |path: &str| threads_for(Path::new(path)).unwrap().current_num_threads();
+        let threads = |path: &str| automatic_threads(platform::is_on_network(Path::new(path)));
         assert_eq!(threads(if cfg!(windows) { "C:\\" } else { "/" }), all.min(LOCAL_THREADS));
         if cfg!(windows) {
             assert_eq!(threads(r"\\server\share\folder"), all);

@@ -393,13 +393,13 @@ pub fn format_delta(left: u64, right: u64) -> String {
 
 /// Scans both locations at the same time. If one side fails, the other is cancelled and that
 /// failure is returned.
-fn scan_both(paths: [&Path; 2], method: Method, progress: [&Progress; 2]) -> anyhow::Result<[Tree; 2]> {
+fn scan_both(paths: [&Path; 2], method: Method, threads: Option<usize>, progress: [&Progress; 2]) -> anyhow::Result<[Tree; 2]> {
     let results = std::thread::scope(|s| {
         let jobs = [0, 1].map(|i| {
             std::thread::Builder::new()
                 .name(format!("scan-{}", ["left", "right"][i]))
                 .spawn_scoped(s, move || {
-                    let result = scan::scan(paths[i], method, progress[i]);
+                    let result = scan::with_threads(threads, || scan::scan(paths[i], method, progress[i]));
                     if result.is_err() {
                         progress[1 - i].cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -423,11 +423,17 @@ fn scan_both(paths: [&Path; 2], method: Method, progress: [&Progress; 2]) -> any
     }
 }
 
-/// Scans both locations and compares them. Calls `matching` in between: when both have been
-/// scanned and are about to be matched.
-pub fn compare(paths: [&Path; 2], method: Method, progress: [&Progress; 2], matching: impl FnOnce()) -> anyhow::Result<Diff> {
+/// Scans both locations, each with this many `threads` (see [`scan::with_threads`]), and compares
+/// them. Calls `matching` in between: when both have been scanned and are about to be matched.
+pub fn compare(
+    paths: [&Path; 2],
+    method: Method,
+    threads: Option<usize>,
+    progress: [&Progress; 2],
+    matching: impl FnOnce(),
+) -> anyhow::Result<Diff> {
     let start = Instant::now();
-    let [left, right] = scan_both(paths, method, progress)?;
+    let [left, right] = scan_both(paths, method, threads, progress)?;
     matching();
     let mut diff = Diff::new(&left, &right);
     diff.elapsed = start.elapsed();
@@ -620,14 +626,14 @@ mod tests {
         std::fs::write(b.path().join("extra.bin"), vec![0u8; 1000]).unwrap();
         let p = [Progress::new(), Progress::new()];
         let mut matched = false;
-        let d = compare([a.path(), b.path()], Method::Walk, [&p[0], &p[1]], || matched = true).unwrap();
+        let d = compare([a.path(), b.path()], Method::Walk, None, [&p[0], &p[1]], || matched = true).unwrap();
         assert!(matched);
         assert_eq!(d.changes(), 1);
         assert_eq!(d.totals[Status::OnlyRight.index()], Total { items: 1, bytes: 1000 });
         assert_eq!(d.totals[Status::Same.index()].items, 1);
 
         let missing = a.path().join("missing");
-        let err = compare([missing.as_path(), b.path()], Method::Walk, [&p[0], &p[1]], || panic!("nothing to match")).unwrap_err();
+        let err = compare([missing.as_path(), b.path()], Method::Walk, None, [&p[0], &p[1]], || panic!("nothing to match")).unwrap_err();
         assert!(!err.is::<Cancelled>());
         assert!(format!("{err:#}").contains("missing"), "{err:#}");
     }

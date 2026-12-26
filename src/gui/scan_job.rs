@@ -88,7 +88,8 @@ impl App {
             return;
         }
         let (scanned, method) = (paths.clone(), self.method);
-        let (progress, rx) = spawn_scan(ctx, move |progress, found| scan::scan_events(&scanned, method, progress, found));
+        let (progress, rx) =
+            self.spawn_scan(ctx, move |progress, found| scan::scan_events(&scanned, method, progress, found));
         self.show_scan(paths, progress, rx);
     }
 
@@ -131,7 +132,7 @@ impl App {
         }
         let scanned = path.clone();
         let (progress, rx) =
-            spawn_scan(ctx, move |progress, found| Ok(scan::walk_folder_events(&scanned, progress, found)?));
+            self.spawn_scan(ctx, move |progress, found| Ok(scan::walk_folder_events(&scanned, progress, found)?));
         self.show_rescan(id, path, progress, rx);
     }
 
@@ -263,6 +264,31 @@ impl App {
         }
     }
 
+    /// Runs `work`, which scans something, in the background with as many threads as the settings
+    /// say. It gets the progress to keep up to date and a function to report what it finds to;
+    /// both, and its result, come out of what this returns.
+    pub(super) fn spawn_scan(
+        &self,
+        ctx: &egui::Context,
+        work: impl FnOnce(&Progress, &(dyn Fn(scan::Event) + Sync)) -> anyhow::Result<()> + Send + 'static,
+    ) -> (Arc<Progress>, Receiver<ScanMessage>) {
+        let progress = Arc::new(Progress::new());
+        let (tx, rx) = mpsc::channel();
+        let (thread_progress, ctx, threads) = (progress.clone(), ctx.clone(), self.store.settings.threads);
+        std::thread::Builder::new()
+            .name("scan".into())
+            .spawn(move || {
+                let found = |event| {
+                    let _ = tx.send(ScanMessage::Found(event));
+                };
+                let result = scan::with_threads(threads, || work(&thread_progress, &found));
+                let _ = tx.send(ScanMessage::Finished(result));
+                ctx.request_repaint();
+            })
+            .expect("failed to spawn scan thread");
+        (progress, rx)
+    }
+
     /// Shows a finished tree.
     #[cfg(test)]
     pub(super) fn set_tree(&mut self, tree: Tree, targets: Vec<PathBuf>) {
@@ -272,29 +298,6 @@ impl App {
         self.treemap.reset();
         self.info(text);
     }
-}
-
-/// Runs `scan` on a thread of its own. It gets the progress to keep up to date and a function to
-/// report what it finds to; both, and its result, come out of what this returns.
-fn spawn_scan(
-    ctx: &egui::Context,
-    scan: impl FnOnce(&Progress, &(dyn Fn(scan::Event) + Sync)) -> anyhow::Result<()> + Send + 'static,
-) -> (Arc<Progress>, Receiver<ScanMessage>) {
-    let progress = Arc::new(Progress::new());
-    let (tx, rx) = mpsc::channel();
-    let (thread_progress, ctx) = (progress.clone(), ctx.clone());
-    std::thread::Builder::new()
-        .name("scan".into())
-        .spawn(move || {
-            let found = |event| {
-                let _ = tx.send(ScanMessage::Found(event));
-            };
-            let result = scan(&thread_progress, &found);
-            let _ = tx.send(ScanMessage::Finished(result));
-            ctx.request_repaint();
-        })
-        .expect("failed to spawn scan thread");
-    (progress, rx)
 }
 
 /// The status message for a scan that has just finished.

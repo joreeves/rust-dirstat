@@ -185,7 +185,7 @@ fn harness() -> Harness<'static, App> {
         .wgpu()
         .build_eframe(|cc| {
             cc.egui_ctx.add_font_provider(Arc::new(egui_system_font_provider::SystemFontProvider::new()));
-            App::new(cc, Vec::new(), Method::Auto)
+            app(cc, Vec::new(), Method::Auto)
         });
     let app = h.state_mut();
     app.drives_task = None;

@@ -131,10 +131,10 @@ impl App {
         let progress = [Arc::new(Progress::new()), Arc::new(Progress::new())];
         let matching = Arc::new(AtomicBool::new(false));
         let (thread_progress, thread_paths, thread_matching) = (progress.clone(), paths.clone(), matching.clone());
-        let (method, ctx2) = (self.method, ctx.clone());
+        let (method, threads, ctx2) = (self.method, self.store.settings.threads, ctx.clone());
         let task = Task::spawn("compare", ctx, move || {
             let [p0, p1] = &thread_progress;
-            diff::compare([&thread_paths[0], &thread_paths[1]], method, [p0, p1], || {
+            diff::compare([&thread_paths[0], &thread_paths[1]], method, threads, [p0, p1], || {
                 thread_matching.store(true, Ordering::Relaxed);
                 ctx2.request_repaint();
             })

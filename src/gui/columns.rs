@@ -30,6 +30,26 @@ struct Drag {
     widths: Vec<f32>,
 }
 
+/// The tables whose columns are remembered from one start to the next: a scan, its file types and a
+/// comparison.
+pub const TABLES: [&str; 3] = ["tree", "exts", "diff"];
+
+/// Where the columns of the table called `name` are remembered.
+fn state_id(name: &'static str) -> Id {
+    Id::unique(("columns", name))
+}
+
+/// The widths of the columns after the first one as the user chose them, once the table has been
+/// on screen.
+pub fn widths(ctx: &egui::Context, name: &'static str) -> Option<Vec<f32>> {
+    ctx.data(|d| d.get_temp::<State>(state_id(name))).map(|state| state.rest)
+}
+
+/// Gives the table the widths that [`widths`] returned some other time.
+pub fn set_widths(ctx: &egui::Context, name: &'static str, widths: Vec<f32>) {
+    ctx.data_mut(|d| d.insert_temp(state_id(name), State { rest: widths, drag: None }));
+}
+
 /// The columns of one table, for one frame.
 pub struct Columns {
     id: Id,
@@ -53,7 +73,7 @@ impl Columns {
     /// The first column is at least `first_min` wide and takes the width the others leave.
     /// `rest` gives the default and the narrowest width of each of the others.
     pub fn new(ui: &egui::Ui, name: &'static str, first_min: f32, rest: &[(f32, f32)]) -> Self {
-        let id = Id::unique(("columns", name));
+        let id = state_id(name);
         let defaults: Vec<f32> = rest.iter().map(|c| c.0).collect();
         let mins: Vec<f32> = std::iter::once(first_min).chain(rest.iter().map(|c| c.1)).collect();
         let mut state = ui.data(|d| d.get_temp::<State>(id)).unwrap_or_default();
@@ -184,7 +204,7 @@ pub struct Shown {
 
 #[cfg(test)]
 pub fn shown(ctx: &egui::Context, name: &'static str) -> Shown {
-    ctx.data(|d| d.get_temp(Id::unique(("columns", name)).with("shown"))).expect("the table has been shown")
+    ctx.data(|d| d.get_temp(state_id(name).with("shown"))).expect("the table has been shown")
 }
 
 #[cfg(test)]

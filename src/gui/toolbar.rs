@@ -80,6 +80,10 @@ impl App {
                     }
                 });
             });
+            ui.separator();
+            if ui.button("⚙ Settings").clicked() {
+                actions.push(Action::OpenSettings);
+            }
             if !mft::SUPPORTED {
                 return; // Only one way to scan.
             }
