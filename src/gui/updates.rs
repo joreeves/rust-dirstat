@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 
-use super::App;
 use super::actions::Action;
+use super::task::{Crashed, Task};
 use super::toolbar::short_label;
+use super::{App, ERROR_COLOR};
 use crate::update::{self, Installed};
 use crate::util::format_size;
 
@@ -17,54 +17,38 @@ pub(super) struct UpdateJob {
     received: Arc<AtomicU64>,
     total: u64,
     /// `Ok` once the installer has started (the app then closes).
-    rx: Receiver<Result<(), String>>,
+    task: Task<Result<(), String>>,
 }
 
 impl App {
     /// Asks GitHub for the latest release in the background. Only a newer release is reported;
     /// failures (offline, proxy, rate limit) are silent.
     pub(super) fn check_for_updates(&mut self, ctx: &egui::Context) {
-        let (tx, rx) = mpsc::channel();
-        let ctx = ctx.clone();
-        let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
-            if let Ok(update::Outcome::Available(release)) = update::check() {
-                let _ = tx.send(release);
-                ctx.request_repaint();
-            }
-        });
-        if spawned.is_ok() {
-            self.update_rx = Some(rx);
-        }
+        let check = || match update::check() {
+            Ok(update::Outcome::Available(release)) => Some(release),
+            _ => None,
+        };
+        self.update_check = Task::spawn("update-check", ctx, check).ok();
     }
 
     /// Takes in the result of the check and of the download.
     pub(super) fn poll_updates(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.update_rx {
-            match rx.try_recv() {
-                Ok(release) => {
-                    self.update = Some(release);
-                    self.update_rx = None;
-                }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.update_rx = None,
-            }
+        if let Some(result) = self.update_check.as_ref().and_then(Task::poll) {
+            self.update_check = None;
+            self.update = result.ok().flatten();
         }
         if let Some(job) = &self.updating {
-            match job.rx.try_recv() {
-                Ok(Ok(())) => {
-                    // The installer is running: get out of its way.
-                    self.updating = None;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Ok(Err(e)) => {
-                    self.updating = None;
-                    self.update_error = Some(e);
-                }
-                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
-                Err(TryRecvError::Disconnected) => {
-                    self.updating = None;
-                    self.update_error = Some("the update stopped unexpectedly".into());
-                }
+            let Some(result) = job.task.poll() else {
+                // Show how far the download is.
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            };
+            self.updating = None;
+            match result {
+                // The installer is running: get out of its way.
+                Ok(Ok(())) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(Err(e)) => self.update_error = Some(e),
+                Err(Crashed) => self.update_error = Some("the update stopped unexpectedly".into()),
             }
         }
     }
@@ -77,18 +61,15 @@ impl App {
             return;
         }
         let received = Arc::new(AtomicU64::new(0));
-        let (tx, rx) = mpsc::channel();
-        let (thread_received, ctx2) = (received.clone(), ctx.clone());
-        let total = asset.size;
-        let spawned = std::thread::Builder::new().name("update".into()).spawn(move || {
+        let (thread_received, total) = (received.clone(), asset.size);
+        let task = Task::spawn("update", ctx, move || {
             let result = update::download(&asset, &thread_received).and_then(|path| update::run_installer(&path, true));
-            let _ = tx.send(result.map_err(|e| format!("{e:#}")));
-            ctx2.request_repaint();
+            result.map_err(|e| format!("{e:#}"))
         });
-        match spawned {
-            Ok(_) => {
+        match task {
+            Ok(task) => {
                 self.update_error = None;
-                self.updating = Some(UpdateJob { received, total, rx });
+                self.updating = Some(UpdateJob { received, total, task });
             }
             Err(e) => self.update_error = Some(e.to_string()),
         }
@@ -118,7 +99,7 @@ impl App {
                     actions.push(Action::InstallUpdate);
                 }
                 if let Some(e) = &self.update_error {
-                    let text = RichText::new(format!("Update failed: {e}")).color(Color32::from_rgb(235, 90, 70));
+                    let text = RichText::new(format!("Update failed: {e}")).color(ERROR_COLOR);
                     short_label(ui, text, ui.available_width() * 0.5);
                 }
             }

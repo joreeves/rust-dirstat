@@ -3,9 +3,9 @@
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, RichText, Sense};
 use egui_extras::TableBuilder;
 
-use super::View;
 use super::actions::{Action, can_delete, context_menu};
 use super::columns::Columns;
+use super::{View, WARNING_COLOR};
 use crate::model::{Node, NodeId, Tree};
 use crate::util::{format_count, format_size};
 
@@ -70,7 +70,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                         text = text.italics();
                     }
                     if n.is_unreadable() {
-                        text = text.color(Color32::from_rgb(230, 160, 40));
+                        text = text.color(WARNING_COLOR);
                     }
                     if n.is_pending() {
                         text = text.weak();

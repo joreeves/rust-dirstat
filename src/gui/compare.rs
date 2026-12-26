@@ -4,13 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Button, RichText};
 
 use super::actions::Action;
-use super::task::Task;
+use super::task::{Crashed, Task};
 use super::view::View;
 use super::{App, diff_view};
 use crate::diff::{self, Diff, Side};
@@ -32,7 +31,7 @@ pub(super) struct CompareJob {
     pub(super) progress: [Arc<Progress>; 2],
     /// Set once both scans are done and the trees are being matched.
     pub(super) matching: Arc<AtomicBool>,
-    rx: Receiver<anyhow::Result<Diff>>,
+    task: Task<anyhow::Result<Diff>>,
     pub(super) started: Instant,
 }
 
@@ -129,47 +128,37 @@ impl App {
         if self.busy() {
             return;
         }
+        let progress = [Arc::new(Progress::new()), Arc::new(Progress::new())];
+        let matching = Arc::new(AtomicBool::new(false));
+        let (thread_progress, thread_paths, thread_matching) = (progress.clone(), paths.clone(), matching.clone());
+        let (method, ctx2) = (self.method, ctx.clone());
+        let task = Task::spawn("compare", ctx, move || {
+            let [p0, p1] = &thread_progress;
+            diff::compare([&thread_paths[0], &thread_paths[1]], method, [p0, p1], || {
+                thread_matching.store(true, Ordering::Relaxed);
+                ctx2.request_repaint();
+            })
+        });
+        let task = match task {
+            Ok(task) => task,
+            Err(e) => return self.error(format!("Could not start the comparison: {e}")),
+        };
         self.discard();
         self.confirm_delete = None;
         self.compare_dialog = None;
         self.epoch += 1;
-        let progress = [Arc::new(Progress::new()), Arc::new(Progress::new())];
-        let matching = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-        let (thread_progress, thread_paths, thread_matching) = (progress.clone(), paths.clone(), matching.clone());
-        let (method, ctx2) = (self.method, ctx.clone());
-        std::thread::Builder::new()
-            .name("compare".into())
-            .spawn(move || {
-                let [p0, p1] = &thread_progress;
-                let result = diff::compare([&thread_paths[0], &thread_paths[1]], method, [p0, p1], || {
-                    thread_matching.store(true, Ordering::Relaxed);
-                    ctx2.request_repaint();
-                });
-                let _ = tx.send(result);
-                ctx2.request_repaint();
-            })
-            .expect("failed to spawn compare thread");
-        self.compare_job = Some(CompareJob { paths, progress, matching, rx, started: Instant::now() });
+        self.compare_job = Some(CompareJob { paths, progress, matching, task, started: Instant::now() });
     }
 
     /// Shows the comparison once it is done.
     pub(super) fn poll_compare(&mut self) {
-        let Some(job) = &self.compare_job else { return };
-        match job.rx.try_recv() {
-            Ok(result) => {
-                let job = self.compare_job.take().expect("compare job present");
-                match result {
-                    Ok(diff) => self.set_diff(diff, job.paths),
-                    Err(e) if e.is::<Cancelled>() => self.info("Comparison cancelled"),
-                    Err(e) => self.error(format!("Comparison failed: {e:#}")),
-                }
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.compare_job = None;
-                self.error("The comparison stopped unexpectedly");
-            }
+        let Some(result) = self.compare_job.as_ref().and_then(|job| job.task.poll()) else { return };
+        let Some(job) = self.compare_job.take() else { return };
+        match result {
+            Ok(Ok(diff)) => self.set_diff(diff, job.paths),
+            Ok(Err(e)) if e.is::<Cancelled>() => self.info("Comparison cancelled"),
+            Ok(Err(e)) => self.error(format!("Comparison failed: {e:#}")),
+            Err(Crashed) => self.error("The comparison stopped unexpectedly"),
         }
     }
 

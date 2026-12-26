@@ -24,7 +24,7 @@ pub struct ReportOptions {
 pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> io::Result<()> {
     let root = tree.node(tree.root());
     let info = &tree.info;
-    let title = tree.path_of(tree.root()).map(|p| p.display().to_string()).unwrap_or_else(|| root.name().to_string());
+    let title = tree.path_or_name(tree.root());
     writeln!(
         out,
         "{}  {} in {} files, {} folders",
@@ -67,8 +67,7 @@ pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> 
         writeln!(out, "\nLargest files:")?;
         for id in largest_files(tree, opts.files) {
             let n = tree.node(id);
-            let path = tree.path_of(id).map(|p| p.display().to_string()).unwrap_or_else(|| n.name().to_string());
-            writeln!(out, "{:>11}  {}", format_size(n.size), path)?;
+            writeln!(out, "{:>11}  {}", format_size(n.size), tree.path_or_name(id))?;
         }
     }
     Ok(())
