@@ -20,6 +20,7 @@ use crate::scan::{self, Cancelled, Progress};
 use crate::util::{format_count, format_size};
 
 mod screenshots;
+mod settings;
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -42,6 +43,14 @@ fn fixture() -> Fixture {
     Fixture { _dir: dir, root }
 }
 
+/// The app as it opens for the first time. It has no file to keep settings in: tests never read or
+/// write the real one.
+fn app(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>, method: Method) -> App {
+    let mut app = App::new(cc, Some(method), Store::default());
+    app.start_scan(initial, &cc.egui_ctx);
+    app
+}
+
 fn start(root: &Path) -> Harness<'static, App> {
     let root = root.to_path_buf();
     let mut h = Harness::builder()
@@ -50,7 +59,7 @@ fn start(root: &Path) -> Harness<'static, App> {
         .with_accessibility_check(false)
         // Emoji icons come from system fonts at runtime; the headless harness only has egui's.
         .allow_missing_glyphs()
-        .build_eframe(move |cc| App::new(cc, vec![root], Method::Walk));
+        .build_eframe(move |cc| app(cc, vec![root], Method::Walk));
     wait(&mut h, "scan and first treemap render", scanned);
     h
 }
@@ -126,7 +135,7 @@ fn render_layout() {
         .with_accessibility_check(false)
         .allow_missing_glyphs()
         .wgpu()
-        .build_eframe(move |cc| App::new(cc, vec![root], Method::Walk));
+        .build_eframe(move |cc| app(cc, vec![root], Method::Walk));
     wait(&mut h, "scan and first treemap render", scanned);
     h.render().unwrap().save(out.join("layout-default.png")).unwrap();
     // Drag the File types panel edge to the left, then far to the right.
@@ -168,7 +177,7 @@ fn render_welcome() {
         .with_accessibility_check(false)
         .allow_missing_glyphs()
         .wgpu()
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Auto));
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Auto));
     wait(&mut h, "the list of drives", |app| app.drives_task.is_none());
     h.run_steps(3);
     let first = h.state().drives.first().map(|d| d.root.clone());
@@ -190,7 +199,7 @@ fn welcome_screen_offers_drives_and_folder_picker() {
         .with_accessibility_check(false)
         .allow_missing_glyphs()
         // Walk, so an elevated run (CI) does not start a raw-volume MFT read of a real drive.
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Walk));
     wait(&mut h, "the list of drives", |app| app.drives_task.is_none());
     h.run_steps(3);
     assert!(h.state().loaded.is_none() && h.state().scan.is_none());
@@ -233,7 +242,7 @@ fn update_notice_appears_when_a_newer_release_is_found() {
         .with_step_dt(1.0 / 60.0)
         .with_accessibility_check(false)
         .allow_missing_glyphs()
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Walk));
     h.run_steps(2);
     assert!(h.query_by_label_contains("Update available").is_none());
     // Stand in for the background check (tests never call GitHub).
@@ -258,7 +267,7 @@ fn an_installed_copy_offers_to_update_itself() {
         .with_step_dt(1.0 / 60.0)
         .with_accessibility_check(false)
         .allow_missing_glyphs()
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Walk));
     h.state_mut().installed = Installed::Yes;
     // Nothing listens on port 9 here, so the download fails straight away (tests never download).
     let installer = update::Asset {
@@ -330,7 +339,7 @@ fn start_with_tree(t: Tree) -> Harness<'static, App> {
         .with_step_dt(1.0 / 60.0)
         .with_accessibility_check(false)
         .allow_missing_glyphs()
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Walk));
     h.state_mut().set_tree(t, vec![PathBuf::from("D:\\")]);
     wait(&mut h, "treemap", scanned);
     h
@@ -423,7 +432,7 @@ fn frame_cost() {
         .with_step_dt(1.0 / 60.0)
         .with_accessibility_check(false)
         .allow_missing_glyphs()
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Walk));
     h.state_mut().set_tree(big, vec![PathBuf::from("D:\\")]);
     wait(&mut h, "treemap", scanned);
     // Expand the first folder so the table has 2,000+ rows.
@@ -492,7 +501,7 @@ fn multiple_drives_can_be_ticked_and_scanned_together() {
         .with_step_dt(1.0 / 60.0)
         .with_accessibility_check(false)
         .allow_missing_glyphs()
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk));
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Walk));
     fake_drives(&mut h, &[&a.root, &b.root]);
 
     // Nothing ticked: the multi-drive button is disabled.
@@ -1030,7 +1039,7 @@ fn idle_harness() -> Harness<'static, App> {
         .with_step_dt(1.0 / 60.0)
         .with_accessibility_check(false)
         .allow_missing_glyphs()
-        .build_eframe(|cc| App::new(cc, Vec::new(), Method::Walk))
+        .build_eframe(|cc| app(cc, Vec::new(), Method::Walk))
 }
 
 /// The summary panel's button for a kind of difference (the table shows the same words).
@@ -1268,7 +1277,7 @@ fn render_compare() {
         .build_eframe(|cc| {
             // System fonts for the icons, like the real window.
             cc.egui_ctx.add_font_provider(std::sync::Arc::new(egui_system_font_provider::SystemFontProvider::new()));
-            App::new(cc, Vec::new(), Method::Walk)
+            app(cc, Vec::new(), Method::Walk)
         });
     fake_drives(&mut h, &[&a.root, &b.root]);
     h.get_by_label("↔ Compare…").click();
@@ -1764,7 +1773,7 @@ fn live_scan_cost() {
         .with_step_dt(1.0 / 60.0)
         .with_accessibility_check(false)
         .allow_missing_glyphs()
-        .build_eframe(move |cc| App::new(cc, vec![dir], Method::Walk));
+        .build_eframe(move |cc| app(cc, vec![dir], Method::Walk));
     let start = Instant::now();
     let (mut times, mut first_shown) = (Vec::new(), None);
     // When the treemap first had an image, and how many different ones it showed.

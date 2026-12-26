@@ -12,6 +12,7 @@ pub mod gui;
 pub mod model;
 pub mod platform;
 pub mod scan;
+pub mod settings;
 pub mod treemap;
 pub mod update;
 pub mod util;

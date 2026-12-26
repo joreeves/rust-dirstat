@@ -15,6 +15,7 @@ use std::thread;
 use std::time::Instant;
 
 pub use self::assemble::{Assembly, Event, Feed, LISTING_CHUNK, Listing};
+pub use self::walk::automatic_threads;
 use crate::model::{ScanInfo, Tree};
 
 /// Which scanner to use.
@@ -99,6 +100,18 @@ impl fmt::Display for Cancelled {
 }
 
 impl std::error::Error for Cancelled {}
+
+/// The most threads that a scan can be told to use.
+pub const MAX_THREADS: usize = 256;
+
+/// Runs `scan`, which calls one of the functions below, so that it reads with this many threads.
+/// (`None`: as many as suit the disk, see [`automatic_threads`].)
+pub fn with_threads<T: Send>(threads: Option<usize>, scan: impl FnOnce() -> anyhow::Result<T> + Send) -> anyhow::Result<T> {
+    match threads {
+        Some(threads) => walk::start_threads(threads)?.install(scan),
+        None => scan(),
+    }
+}
 
 /// Scans `path` with the requested method. With [`Method::Auto`], MFT failures (other than
 /// cancellation) fall back to the walker and the reason is recorded in `tree.info.note`.
@@ -265,5 +278,29 @@ mod tests {
 
         let cancelled = collect(&paths, |feed| report(feed).and(Err(Cancelled)));
         assert_eq!(cancelled.err(), Some(Cancelled));
+    }
+
+    #[test]
+    fn a_scan_reads_with_as_many_threads_as_it_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..200 {
+            std::fs::create_dir(dir.path().join(format!("{i}"))).unwrap();
+        }
+        let paths = [dir.path().to_path_buf()];
+        for threads in [1, 3] {
+            let used = Mutex::new(std::collections::HashSet::new());
+            let sink = |event| {
+                if let Event::Listing(_) = event {
+                    used.lock().unwrap().insert(thread::current().id());
+                    // Long enough for the other threads to get their share.
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            with_threads(Some(threads), || scan_events(&paths, Method::Walk, &Progress::new(), &sink)).unwrap();
+            assert_eq!(used.lock().unwrap().len(), threads);
+        }
+        // The finished tree is put together on a thread besides these, so one is enough.
+        let tree = with_threads(Some(1), || scan_many(&paths, Method::Walk, &Progress::new())).unwrap();
+        assert_eq!(tree.node(tree.root()).dirs, 200);
     }
 }

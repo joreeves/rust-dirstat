@@ -9,6 +9,7 @@ mod ext_view;
 mod jobs;
 mod scan_job;
 mod screens;
+mod settings;
 mod task;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ use self::compare::{CompareDialog, CompareJob, Compared};
 use self::dialogs::{OpenDialog, Purpose};
 use self::jobs::Job;
 use self::scan_job::{GROW_BUDGET, HIDDEN_GROW_BUDGET, Loaded, ScanJob};
+use self::settings::SettingsDialog;
 use self::task::Task;
 use self::treemap_view::{Source, TreemapView};
 use self::updates::UpdateJob;
@@ -37,18 +39,18 @@ use self::view::{View, apply_view_action};
 use crate::model::{NodeId, Tree};
 use crate::platform::{self, DriveInfo};
 use crate::scan::Method;
+use crate::settings::Store;
 use crate::update::{self, Installed};
 
 /// Opens the main window. If `initial` is not empty, scanning starts right away (several
 /// locations are combined into one view). With `compare`, the two `initial` locations are
-/// compared instead.
-pub fn run(initial: Vec<PathBuf>, compare: bool, method: Method) -> anyhow::Result<()> {
+/// compared instead. Without a `method`, it is the one that was chosen last.
+pub fn run(initial: Vec<PathBuf>, compare: bool, method: Option<Method>) -> anyhow::Result<()> {
+    let store = Store::open(crate::settings::default_file());
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: settings::sized_window(&store.settings.layout)
             .with_title(format!("{} {}", crate::APP_NAME, env!("CARGO_PKG_VERSION")))
-            .with_icon(window_icon())
-            .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([720.0, 480.0]),
+            .with_icon(window_icon()),
         // Show each frame as soon as it is drawn, so hover highlights and scrolling keep up with
         // the mouse pointer. With vsync, every frame waits for the display's next refresh (and
         // eframe's default lets two wait in line): up to 31 ms per frame over Remote Desktop,
@@ -68,16 +70,13 @@ pub fn run(initial: Vec<PathBuf>, compare: bool, method: Method) -> anyhow::Resu
         crate::APP_NAME,
         options,
         Box::new(move |cc| {
-            let mut app = if compare {
-                let mut app = App::new(cc, Vec::new(), method);
-                if let Ok(pair) = <[PathBuf; 2]>::try_from(initial) {
-                    app.start_compare(pair, &cc.egui_ctx);
-                }
-                app
-            } else {
-                App::new(cc, initial, method)
-            };
-            if !update::disabled() {
+            let mut app = App::new(cc, method, store);
+            if !compare {
+                app.start_scan(initial, &cc.egui_ctx);
+            } else if let Ok(pair) = <[PathBuf; 2]>::try_from(initial) {
+                app.start_compare(pair, &cc.egui_ctx);
+            }
+            if app.checks_for_updates() {
                 app.check_for_updates(&cc.egui_ctx);
             }
             Ok(Box::new(app))
@@ -134,30 +133,41 @@ const SIDE_MIN_WIDTH: f32 = 240.0;
 /// The three panels that show a scan or a comparison. Show them in the order of the methods:
 /// each takes its part of the room that is left.
 struct Panels<'a> {
+    /// The height of the window without its toolbar and status bar. While a scan runs, there is
+    /// less for the panels, because its progress is above them.
+    height: f32,
     view: &'a mut View,
     actions: &'a mut Vec<Action>,
 }
 
 impl Panels<'_> {
-    /// The treemap, along the bottom.
-    fn treemap(&mut self, ui: &mut egui::Ui, source: &Source, treemap: &mut TreemapView) {
-        let height = ui.available_height();
-        egui::Panel::bottom("treemap")
+    /// The treemap, along the bottom. `share` is how much of the height it gets: at first from
+    /// the last time the window was open, and then as the user drags it.
+    fn treemap(&mut self, ui: &mut egui::Ui, source: &Source, treemap: &mut TreemapView, share: &mut Option<f32>) {
+        let panel = egui::Panel::bottom("treemap")
             .resizable(true)
-            .default_size(height * 0.5)
+            .default_size(self.height * share.unwrap_or(0.5).clamp(0.1, 0.9))
             .min_size(120.0)
             .show(ui, |ui| treemap_view::show(ui, source, self.view, treemap, self.actions));
+        *share = Some((panel.response.rect.height() / self.height.max(1.0)).min(1.0));
     }
 
-    /// The panel on the right. It is remembered under `id` how wide it is.
-    fn side(&mut self, ui: &mut egui::Ui, id: &'static str, show: impl FnOnce(&mut egui::Ui, &View, &mut Vec<Action>)) {
+    /// The panel on the right, called `id`. `width` is how wide it is, in the same way.
+    fn side(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &'static str,
+        width: &mut Option<f32>,
+        show: impl FnOnce(&mut egui::Ui, &View, &mut Vec<Action>),
+    ) {
         // Keep enough room for the table so the panel never covers its columns.
         let max = (ui.available_width() - self.view.tree_min_width).max(SIDE_MIN_WIDTH);
-        egui::Panel::right(id)
+        let panel = egui::Panel::right(id)
             .resizable(true)
-            .default_size(330.0)
+            .default_size(width.unwrap_or(330.0))
             .size_range(SIDE_MIN_WIDTH..=max)
             .show(ui, |ui| show(ui, self.view, self.actions));
+        *width = Some(panel.response.rect.width());
     }
 
     /// The table, in the middle.
@@ -173,6 +183,11 @@ struct Message {
 }
 
 pub struct App {
+    /// What is remembered from one start to the next.
+    store: Store,
+    settings_dialog: Option<SettingsDialog>,
+    /// How this window scans. (The settings have what was chosen in it, not what the command line
+    /// says for once.)
     method: Method,
     elevated: bool,
     drives: Vec<DriveInfo>,
@@ -210,11 +225,15 @@ pub struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>, method: Method) -> Self {
-        cc.egui_ctx.global_style_mut(|style| style.interaction.selectable_labels = false);
+    fn new(cc: &eframe::CreationContext<'_>, method: Option<Method>, store: Store) -> Self {
+        // (In the light and the dark style: the theme can change.)
+        cc.egui_ctx.all_styles_mut(|style| style.interaction.selectable_labels = false);
+        let elevated = platform::is_elevated();
         let mut app = Self {
-            method,
-            elevated: platform::is_elevated(),
+            method: method.unwrap_or_else(|| settings::usable_method(store.settings.method, elevated)),
+            store,
+            settings_dialog: None,
+            elevated,
             drives: Vec::new(),
             drives_task: None,
             selected_drives: BTreeSet::new(),
@@ -236,10 +255,8 @@ impl App {
             updating: None,
             update_error: None,
         };
+        app.apply_settings(&cc.egui_ctx);
         app.refresh_drives(&cc.egui_ctx);
-        if !initial.is_empty() {
-            app.start_scan(initial, &cc.egui_ctx);
-        }
         app
     }
 
@@ -323,7 +340,7 @@ impl App {
 
     /// A dialog is open, which has the keyboard to itself.
     fn dialog_open(&self) -> bool {
-        self.confirm_delete.is_some() || self.compare_dialog.is_some() || self.dialog.is_some()
+        self.confirm_delete.is_some() || self.compare_dialog.is_some() || self.settings_dialog.is_some() || self.dialog.is_some()
     }
 
     fn node_path(&self, id: NodeId) -> Option<PathBuf> {
@@ -356,7 +373,12 @@ impl App {
                     }
                 }
             }
-            Action::SetMethod(m) => self.method = m,
+            Action::SetMethod(m) => {
+                self.method = m;
+                self.store.settings.method = m;
+                self.save_settings();
+            }
+            Action::OpenSettings => self.settings_dialog = Some(SettingsDialog::default()),
             Action::InstallUpdate => self.start_update(ctx),
             Action::Elevate => {
                 let mut args = vec!["gui".to_string()];
@@ -368,6 +390,8 @@ impl App {
                 }
                 args.push("--method".into());
                 args.push(self.method.to_string().to_lowercase());
+                // The new window reads them before this one closes.
+                self.save_settings();
                 if platform::relaunch_elevated(&args) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
@@ -467,6 +491,8 @@ impl eframe::App for App {
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, &mut actions));
 
         let keys = !self.dialog_open();
+        let layout = &mut self.store.settings.layout;
+        let height = ui.available_height();
         // A scan's tree is shown as soon as there is something in it. Until then (and all
         // through an MFT scan, which has nothing to show before it is done) there's only progress.
         let nothing_yet = self.loaded.as_ref().is_none_or(|l| l.tree.node(l.tree.root()).children.is_empty());
@@ -480,16 +506,16 @@ impl eframe::App for App {
             }
             let tree = loaded.tree.clone();
             loaded.view.keys = keys;
-            let mut panels = Panels { view: &mut loaded.view, actions: &mut actions };
-            panels.treemap(ui, &Source::Scan(tree.clone()), &mut self.treemap);
-            panels.side(ui, "types", |ui, view, actions| ext_view::show(ui, &tree, view, actions));
+            let mut panels = Panels { height, view: &mut loaded.view, actions: &mut actions };
+            panels.treemap(ui, &Source::Scan(tree.clone()), &mut self.treemap, &mut layout.treemap);
+            panels.side(ui, "types", &mut layout.types, |ui, view, actions| ext_view::show(ui, &tree, view, actions));
             panels.table(ui, |ui, view, actions| tree_view::show(ui, &tree, view, actions));
         } else if let Some(c) = &mut self.compared {
             let (diff, show_identical) = (c.diff.clone(), c.show_identical);
             c.view.keys = keys;
-            let mut panels = Panels { view: &mut c.view, actions: &mut actions };
-            panels.treemap(ui, &Source::Diff(diff.clone()), &mut self.treemap);
-            panels.side(ui, "diff-summary", |ui, view, actions| {
+            let mut panels = Panels { height, view: &mut c.view, actions: &mut actions };
+            panels.treemap(ui, &Source::Diff(diff.clone()), &mut self.treemap, &mut layout.treemap);
+            panels.side(ui, "diff-summary", &mut layout.differences, |ui, view, actions| {
                 egui::ScrollArea::vertical().show(ui, |ui| diff_view::summary(ui, &diff, view, show_identical, actions));
             });
             panels.table(ui, |ui, view, actions| diff_view::table(ui, &diff, view, show_identical, actions));
@@ -501,9 +527,17 @@ impl eframe::App for App {
 
         self.delete_dialog(&ctx, &mut actions);
         self.compare_dialog(&ctx, &mut actions);
+        self.settings_dialog(&ctx);
+        self.note_layout(&ctx);
         for action in actions {
             self.apply(action, &ctx);
         }
         self.keep_going(&ctx);
+    }
+
+    /// The window is closing.
+    fn on_exit(&mut self) {
+        // If this fails there is no window left to say so in, and little is lost.
+        let _ = self.store.save();
     }
 }

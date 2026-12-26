@@ -20,6 +20,7 @@ A WinDirStat-style disk usage analyzer for Windows and Linux, written in Rust. I
 - **File actions** (right-click): Open, Reveal in Explorer (or your file manager), Copy path, Rescan folder, Move to Recycle Bin (or Trash).
 - **Export** to CSV or JSON, from the window or the command line.
 - **Command-line mode** for scripts: a text report of the largest folders, files and file types.
+- **Settings** for the theme, the update check and the number of scan threads. The window also remembers its size and layout.
 
 | Zoomed into a folder, with `.jpg` files highlighted | Welcome screen with two drives selected |
 |---|---|
@@ -99,7 +100,7 @@ Also:
 - **When offline:** the check fails silently.
 - **From a terminal:** `rust-dirstat check-update` checks; `rust-dirstat update` downloads and runs the installer (Windows).
 - **If an update goes wrong:** the installer logs each step to `%TEMP%\rust-dirstat-update\setup.log`.
-- **To turn the check off:** set the environment variable `DIRSTAT_NO_UPDATE_CHECK=1`.
+- **To turn the check off:** untick it under **⚙ Settings**, or set the environment variable `DIRSTAT_NO_UPDATE_CHECK=1`, which always wins.
 
 ## Usage
 
@@ -120,6 +121,24 @@ While a scan walks the folders, what it has found so far is already on screen, a
 - **Cancel** stops the scan and discards what it found.
 - **One folder or drive again:** right-click it and choose **Rescan this folder**. It is emptied and fills up again while it is read, and everything around it stays on screen. Here **Cancel** puts back what it held before.
 - **MFT scans** show a progress bar instead. The file table lists files in no particular order, so no folder is complete until all of it has been read, which takes seconds.
+
+### Settings
+
+**⚙ Settings** in the toolbar has these. Changes count right away.
+
+| Setting | At first | |
+|---|---|---|
+| **Scan threads** | Automatic | How many folders are read at the same time. Automatic is up to 8 for a local disk, because more usually make it slower, and one per processor core for a network drive. A comparison reads each side with this many. A change counts from the next scan. |
+| **Theme** | Same as the system | Or always light, or always dark. |
+| **Updates** | On | Whether to [check for updates](#updates) when the window opens. |
+
+The window also remembers the scan method, its size, and the sizes of the panels and columns.
+
+- **Where they are:** in `%APPDATA%\rust-dirstat\settings.json`, or `~/.config/rust-dirstat/settings.json` on Linux. Delete that file to start afresh. Uninstalling leaves it there.
+- **With two windows open,** the one that saves last wins. Each saves when a setting changes and when it closes.
+- **The commands** `scan` and `diff` don't use them, so a script does the same for everyone. They have `--threads N` instead.
+
+### Command line
 
 From a terminal:
 
@@ -143,11 +162,16 @@ rust-dirstat --version
 On Linux the commands are the same, with paths such as `/home/me/projects`.
 
 `--method auto|mft|walk` (there is only the walk on Linux):
-- `auto` (the default) uses the MFT when it can and otherwise falls back to the walk, saying why (for example `MFT unavailable: not elevated`).
+- `auto` uses the MFT when it can and otherwise falls back to the walk, saying why (for example `MFT unavailable: not elevated`).
 - `mft` fails instead of falling back.
 - `walk` always walks folders.
+- Without it, `scan` and `diff` use `auto`, and the window uses the method you chose in it last.
 
-Keys in the tree:
+`--threads N` (for `scan` and `diff`) reads with N threads, from 1 to 256, instead of as many as suit the disk.
+
+### Keys
+
+In the tree:
 - **↑/↓** move the selection.
 - **→/←** expand or collapse a folder. **←** on a file selects its parent.
 - **Home/End** jump to the first or last row.
@@ -238,11 +262,12 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/gui/` | eframe app. `mod.rs` holds its state and puts each frame together |
 | `src/gui/scan_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, comparisons, deletes and exports, updating the app, and file dialogs |
 | `src/gui/task.rs` | Runs a piece of work on a thread and hands its result to a later frame |
-| `src/gui/toolbar.rs`, `screens.rs` | The toolbar and status bar; the welcome and progress screens |
+| `src/gui/toolbar.rs`, `screens.rs`, `settings.rs` | The toolbar and status bar; the welcome and progress screens; the Settings dialog |
 | `src/gui/tree_view.rs`, `ext_view.rs`, `diff_view.rs`, `columns.rs` | The tables: the tree, the file types and a comparison. `columns.rs` sizes their columns and moves the lines between them |
 | `src/gui/treemap_view.rs` | The treemap panel, which is rendered on a background thread and uploaded as a texture |
 | `src/diff.rs` | Comparing two scans: matches the trees by path into one tree sized by the bytes that differ, with per-item left/right sizes and status |
 | `src/export.rs`, `src/cli.rs` | CSV/JSON writers and the text reports |
+| `src/settings.rs` | What the window remembers, and the file it is in |
 | `src/update.rs` | Update check against the latest GitHub release; downloads and starts its installer |
 | `src/platform.rs`, `src/platform/windows.rs`, `src/platform/linux.rs` | What differs between Windows and Linux: drives and mount points, admin rights, opening files, and the names for things |
 | `installer/rust-dirstat.iss` | Inno Setup script for the installer |

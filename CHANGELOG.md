@@ -6,6 +6,22 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **⚙ Settings** in the toolbar: the theme (light, dark or the same as the system), whether to check
+  for updates when the window opens, and how many threads a scan uses.
+- The window remembers its size, the sizes of its panels and columns, and the scan method.
+- `scan` and `diff` have `--threads N`, to read with that many threads instead of as many as suit
+  the disk.
+
+### Changed
+
+- `rust-dirstat gui` without `--method` uses the scan method that was chosen in the window last.
+
+### Fixed
+
+- After the system switches between light and dark, dragging over a label no longer selects its text.
+
 ## [0.7.3] - 2026-12-26
 
 ### Fixed

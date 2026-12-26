@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
 use dirstat::cli::{DiffReportOptions, ReportOptions, print_diff_report, print_report};
 use dirstat::scan::{self, Cancelled, Method, Progress};
@@ -27,8 +28,9 @@ enum Command {
     /// (several drives or folders are combined into one view).
     Gui {
         paths: Vec<PathBuf>,
-        #[arg(long, value_enum, default_value_t = Method::Auto)]
-        method: Method,
+        /// How to scan [default: as chosen in the window last].
+        #[arg(long, value_enum)]
+        method: Option<Method>,
         /// Compare the two PATHS instead of combining them.
         #[arg(long)]
         compare: bool,
@@ -45,6 +47,11 @@ enum Command {
     Update,
 }
 
+/// Accepts as many threads as a scan can use.
+fn thread_count() -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::new().range(1..=scan::MAX_THREADS as u64)
+}
+
 #[derive(Args)]
 struct ScanArgs {
     /// Drives or folders to scan, e.g. D:\Projects or /home. Several are combined into one report.
@@ -53,6 +60,10 @@ struct ScanArgs {
     /// auto = MFT when elevated on NTFS, else walk.
     #[arg(long, value_enum, default_value_t = Method::Auto)]
     method: Method,
+    /// Read with this many threads, 1 to 256 [default: up to 8 for a local disk, one per processor
+    /// core for a network drive].
+    #[arg(long, value_name = "N", value_parser = thread_count())]
+    threads: Option<usize>,
     /// Entries listed per folder.
     #[arg(long, default_value_t = 20)]
     top: usize,
@@ -94,6 +105,10 @@ struct DiffArgs {
     /// auto = MFT when elevated on NTFS, else walk.
     #[arg(long, value_enum, default_value_t = Method::Auto)]
     method: Method,
+    /// Read each side with this many threads, 1 to 256 [default: up to 8 for a local disk, one per
+    /// processor core for a network drive].
+    #[arg(long, value_name = "N", value_parser = thread_count())]
+    threads: Option<usize>,
     /// Differences listed per folder.
     #[arg(long, default_value_t = 20)]
     top: usize,
@@ -114,7 +129,7 @@ struct DiffArgs {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        None => run_gui(Vec::new(), false, Method::Auto),
+        None => run_gui(Vec::new(), false, None),
         Some(Command::Gui { paths, compare: true, .. }) if paths.len() != 2 => {
             eprintln!("error: --compare needs exactly two paths");
             ExitCode::from(2)
@@ -229,7 +244,7 @@ fn install_update() -> ExitCode {
     }
 }
 
-fn run_gui(paths: Vec<PathBuf>, compare: bool, method: Method) -> ExitCode {
+fn run_gui(paths: Vec<PathBuf>, compare: bool, method: Option<Method>) -> ExitCode {
     platform::detach_console_if_owned();
     match gui::run(paths, compare, method) {
         Ok(()) => ExitCode::SUCCESS,
@@ -291,7 +306,8 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
             records
         )
     };
-    let tree = with_progress(args.quiet, status, || scan::scan_many(&args.paths, args.method, &progress))?;
+    let work = || scan::with_threads(args.threads, || scan::scan_many(&args.paths, args.method, &progress));
+    let tree = with_progress(args.quiet, status, work)?;
 
     let mut out = std::io::stdout().lock();
     let opts = ReportOptions { top: args.top, depth: args.depth, extensions: args.extensions, files: args.files };
@@ -331,7 +347,8 @@ fn run_diff(args: DiffArgs) -> anyhow::Result<()> {
         format!("{} files, {}", format_count(p.files.load(Ordering::Relaxed)), format_size(p.bytes.load(Ordering::Relaxed)))
     };
     let status = || format!("Left: {}   Right: {}", side(&left), side(&right));
-    let diff = with_progress(args.quiet, status, || diff::compare([&args.left, &args.right], args.method, [&left, &right], || {}))?;
+    let work = || diff::compare([&args.left, &args.right], args.method, args.threads, [&left, &right], || {});
+    let diff = with_progress(args.quiet, status, work)?;
 
     let mut out = std::io::stdout().lock();
     let opts = DiffReportOptions { top: args.top, depth: args.depth, files: args.files };
