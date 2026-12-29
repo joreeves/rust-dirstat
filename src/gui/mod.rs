@@ -493,8 +493,8 @@ impl eframe::App for App {
         let keys = !self.dialog_open();
         let layout = &mut self.store.settings.layout;
         let height = ui.available_height();
-        // A scan's tree is shown as soon as there is something in it. Until then (and all
-        // through an MFT scan, which has nothing to show before it is done) there's only progress.
+        // A scan's tree is shown as soon as there is something in it. Until then there's only
+        // progress.
         let nothing_yet = self.loaded.as_ref().is_none_or(|l| l.tree.node(l.tree.root()).children.is_empty());
         if let Some(job) = self.scan.as_ref().filter(|_| nothing_yet) {
             egui::CentralPanel::default().show(ui, |ui| screens::scanning_ui(ui, job, &mut actions));

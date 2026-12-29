@@ -16,6 +16,11 @@ use crate::util::{format_count, format_size, paths_label};
 
 /// Longest the window spends per frame adding what a running scan has found to the tree.
 pub(super) const GROW_BUDGET: Duration = Duration::from_millis(8);
+/// The same once that hasn't been enough for a while. An MFT scan finds files faster than they can
+/// be added in the time above, and then it is worth some smoothness to have them all sooner.
+const CATCH_UP_BUDGET: Duration = Duration::from_millis(24);
+/// How many frames in a row have to fall short before that.
+const BEHIND_FRAMES: u32 = 5;
 /// The same while the window is minimized. It then only gets a turn about every 100 ms.
 pub(super) const HIDDEN_GROW_BUDGET: Duration = Duration::from_millis(80);
 /// While a scan runs, the treemap is redrawn at most this often. The thread that draws it
@@ -50,6 +55,8 @@ pub(super) struct ScanJob {
     /// own: that folder, and what it held before.
     refill: Option<(NodeId, Emptied)>,
     pub(super) started: Instant,
+    /// How many frames in a row didn't have the time to add everything the scan had found.
+    behind: u32,
     /// The tree has grown since the treemap was last redrawn.
     pub(super) treemap_stale: bool,
     redraw_treemap_at: Instant,
@@ -74,6 +81,7 @@ impl ScanJob {
             assembly,
             refill,
             started: now,
+            behind: 0,
             treemap_stale: false,
             redraw_treemap_at: now,
             blocked_since: None,
@@ -153,7 +161,7 @@ impl App {
 
     /// Adds what the running scan has found since the last frame to the tree on screen. Once
     /// the scan has ended, completes the tree, or takes it away again if the scan failed.
-    /// Spends about `budget` on it.
+    /// Spends about `budget` on it, or more if it has fallen behind.
     pub(super) fn poll_scan(&mut self, budget: Duration) {
         let Some(job) = &mut self.scan else { return };
         let Some(loaded) = &mut self.loaded else {
@@ -189,14 +197,17 @@ impl App {
                 // Then leave the tree free to grow for three times as long as that took.
                 job.redraw_treemap_at = now + (now.duration_since(since) * 3).max(LIVE_TREEMAP_INTERVAL);
             }
-            let deadline = now + budget;
-            let mut grew = false;
+            let deadline = now + if job.behind >= BEHIND_FRAMES { budget.max(CATCH_UP_BUDGET) } else { budget };
+            let mut all_added = true;
+            let (mut grew, mut started) = (false, false);
             while outcome.is_none() {
                 match job.rx.try_recv() {
                     Ok(ScanMessage::Found(event)) => {
+                        started |= matches!(event, scan::Event::Root { .. });
                         job.assembly.apply(tree, event);
                         grew = true;
                         if Instant::now() >= deadline {
+                            all_added = false;
                             break;
                         }
                     }
@@ -205,9 +216,15 @@ impl App {
                     Err(TryRecvError::Disconnected) => outcome = Some(Err(anyhow::anyhow!("the scan stopped unexpectedly"))),
                 }
             }
+            job.behind = if all_added { 0 } else { job.behind + 1 };
             if grew {
                 job.assembly.settle(tree);
                 loaded.view.rows_dirty = true;
+                if started {
+                    // If the scan has started over (as a folder walk, because the MFT couldn't be
+                    // read to the end), what was selected may be gone.
+                    loaded.view.validate(tree);
+                }
                 job.treemap_stale = true;
             }
             if outcome.is_none() {

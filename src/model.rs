@@ -1,15 +1,14 @@
 //! The scanned directory tree, stored as an arena of nodes indexed by [`NodeId`].
 //!
 //! A tree is built in one of two ways:
-//! - All at once: add nodes with [`Tree::add_child`] (as the MFT scanner does) or from a
+//! - All at once: add nodes with [`Tree::add_child`] (as a comparison does) or from a
 //!   [`ScanNode`], then call [`Tree::finalize`], which sums sizes bottom-up, sorts children
 //!   largest-first and builds the per-extension statistics.
-//! - A folder at a time, while it is on screen: [`Tree::add_listing`] keeps every total up to
-//!   date as it goes, and [`Tree::settle`] puts the folders it touched back in order. This is
-//!   how a directory walk arrives.
+//! - A folder at a time, while it is on screen: after some calls of [`Tree::add_listing`],
+//!   [`Tree::settle`] brings the folders above up to date and in order. This is how a scan arrives.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -200,16 +199,18 @@ impl Emptied {
 }
 
 /// What something adds to the folders above it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Totals {
     size: u64,
     files: u32,
     dirs: u32,
 }
 
-/// Folders whose children are waiting for [`Tree::settle`] to put them in order.
+/// What is waiting for [`Tree::settle`].
 #[derive(Clone, Debug, Default)]
 struct Pending {
+    /// Folders that something was added to, and what that adds to the folders above them.
+    grown: BinaryHeap<Grown>,
     /// Folders that got their first children: these are sorted from scratch.
     listed: Vec<NodeId>,
     /// Nodes that may be in the wrong place among their siblings: their totals changed, or
@@ -217,6 +218,34 @@ struct Pending {
     changed: Vec<NodeId>,
     /// Per node, which of the marks below are set. It can be shorter than the arena.
     marks: Vec<u8>,
+}
+
+/// A folder that grew, in an order that has the folder furthest down the arena first. That is
+/// always one that no other folder in the list is above of: a folder comes before its contents.
+#[derive(Clone, Copy, Debug)]
+struct Grown {
+    folder: NodeId,
+    by: Totals,
+}
+
+impl PartialEq for Grown {
+    fn eq(&self, other: &Self) -> bool {
+        self.folder == other.folder
+    }
+}
+
+impl Eq for Grown {}
+
+impl PartialOrd for Grown {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Grown {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.folder.cmp(&other.folder)
+    }
 }
 
 /// [`Pending::marks`]: the node is in `listed`.
@@ -398,10 +427,11 @@ impl Tree {
         (at, len as u16)
     }
 
-    /// Adds the entries of folder `dir`, bringing the totals of `dir`, of every folder above
-    /// it and of the file types up to date. Use it to grow a tree that is already on screen:
-    /// unlike [`Tree::add_child`], it needs no [`Tree::finalize`] afterwards. Only the order of
-    /// children is left for [`Tree::settle`], which must run before the tree is read again.
+    /// Adds the entries of folder `dir`, and to the totals of the file types. Use it to grow a
+    /// tree that is already on screen: unlike [`Tree::add_child`], it needs no
+    /// [`Tree::finalize`] afterwards. The totals of `dir` and of every folder above it, and the
+    /// order of children, are left for [`Tree::settle`], which must run before the tree is read
+    /// again.
     ///
     /// Folders among the entries are marked [`flags::PENDING`] until their own listing is added.
     /// A big folder can be added in several parts.
@@ -442,28 +472,38 @@ impl Tree {
             self.pending.listed.push(dir);
         }
         if (size, files, dirs) != (0, 0, 0) {
-            let mut cur = Some(dir);
-            while let Some(id) = cur {
-                let n = &mut self.nodes[id.index()];
-                n.size += size;
-                cur = n.parent();
-                let folder = &mut self.folders[n.detail as usize];
-                folder.files += files;
-                folder.dirs += dirs;
-                if self.pending.mark(id, MARK_CHANGED, arena_len) {
-                    self.pending.changed.push(id);
-                }
-            }
+            self.pending.grown.push(Grown { folder: dir, by: Totals { size, files, dirs } });
         }
         first
     }
 
-    /// Puts the children of every folder touched by [`Tree::add_listing`] since the last call
-    /// back in order, largest first. The work is in proportion to what was added, not to the
-    /// size of the tree, so this can run many times a second while a scan is on screen.
+    /// Brings the totals of every folder up to date with what [`Tree::add_listing`] has added
+    /// since the last call, and puts their children back in order, largest first. The work is in
+    /// proportion to what was added, not to the size of the tree, so this can run many times a
+    /// second while a scan is on screen.
     pub fn settle(&mut self) {
         let mut pending = std::mem::take(&mut self.pending);
         pending.marks.resize(self.nodes.len(), 0);
+        // From the bottom up, so each folder passes on all that was added below it in one go.
+        while let Some(Grown { folder: id, mut by }) = pending.grown.pop() {
+            while let Some(more) = pending.grown.peek().filter(|g| g.folder == id).map(|g| g.by) {
+                pending.grown.pop();
+                by = Totals { size: by.size + more.size, files: by.files + more.files, dirs: by.dirs + more.dirs };
+            }
+            let n = &mut self.nodes[id.index()];
+            n.size += by.size;
+            let parent = n.parent();
+            let folder = self.folder_mut(id);
+            folder.files += by.files;
+            folder.dirs += by.dirs;
+            if pending.marks[id.index()] & MARK_CHANGED == 0 {
+                pending.marks[id.index()] |= MARK_CHANGED;
+                pending.changed.push(id);
+            }
+            if let Some(parent) = parent {
+                pending.grown.push(Grown { folder: parent, by });
+            }
+        }
         for &dir in &pending.listed {
             self.resort_children_of(dir);
         }

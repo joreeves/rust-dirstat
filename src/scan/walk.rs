@@ -31,17 +31,12 @@ pub(super) fn start_threads(threads: usize) -> Result<ThreadPool, ThreadPoolBuil
     ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("scan-{i}")).build()
 }
 
-/// Walks `root` as location number `part`, sending each folder's contents to `feed` as soon
-/// as it has been read.
-///
-/// It starts threads of its own for that, unless it is called on a thread of a rayon pool: then
-/// it uses that pool. (That's what [`super::with_threads`] does.)
-pub fn walk(root: &Path, part: usize, progress: &Progress, feed: &Feed) -> Result<(), Cancelled> {
-    let key = feed.root(part, root);
-    let walk = Walk { mounts: platform::mount_points(), progress, feed };
-    let read = || rayon::scope(|scope| walk.folder(scope, root, key));
+/// Runs `read`, which reads a disk, on threads started for that: as many as suit the disk. If
+/// it is called on a thread of a rayon pool, `read` uses that pool instead. (That's what
+/// [`super::with_threads`] does.)
+pub(super) fn on_scan_threads<T: Send>(on_network: bool, read: impl FnOnce() -> T + Send) -> T {
     let own_threads = if rayon::current_thread_index().is_none() {
-        start_threads(automatic_threads(platform::is_on_network(root))).ok()
+        start_threads(automatic_threads(on_network)).ok()
     } else {
         None
     };
@@ -50,6 +45,14 @@ pub fn walk(root: &Path, part: usize, progress: &Progress, feed: &Feed) -> Resul
         // (Also if they couldn't be started. Then the ones rayon shares have to do.)
         None => read(),
     }
+}
+
+/// Walks `root` as location number `part`, sending each folder's contents to `feed` as soon
+/// as it has been read.
+pub fn walk(root: &Path, part: usize, progress: &Progress, feed: &Feed) -> Result<(), Cancelled> {
+    let key = feed.root(part, root);
+    let walk = Walk { mounts: platform::mount_points(), progress, feed };
+    on_scan_threads(platform::is_on_network(root), || rayon::scope(|scope| walk.folder(scope, root, key)));
     if progress.is_cancelled() { Err(Cancelled) } else { Ok(()) }
 }
 
@@ -176,7 +179,7 @@ mod tests {
             used.lock().unwrap().insert(std::thread::current().name().map(String::from));
         };
         let pool = ThreadPoolBuilder::new().num_threads(2).thread_name(|_| "chosen".into()).build().unwrap();
-        pool.install(|| walk(dir.path(), 0, &Progress::new(), &Feed::new(&sink, 1))).unwrap();
+        pool.install(|| walk(dir.path(), 0, &Progress::new(), &Feed::new(&sink))).unwrap();
         assert_eq!(*used.lock().unwrap(), HashSet::from([Some("chosen".to_string())]));
     }
 }

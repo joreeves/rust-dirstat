@@ -113,7 +113,7 @@ Run `rust-dirstat.exe` (`rust-dirstat` on Linux) to open the window.
 - **Drives you plug in later** are in the list when you come back to the window.
 - **Drives on Linux** are the mounted local disks: `/`, and for example `/home` or a USB stick if they are separate. For a network share, use **Open folder…**.
 
-While a scan walks the folders, what it has found so far is already on screen, and the tree, the file types and the treemap keep growing until it is done:
+While a scan runs, what it has found so far is already on screen, and the tree, the file types and the treemap keep growing until it is done:
 
 ![A scan in progress: the tree and treemap show the folders read so far](docs/screenshots/scanning.png)
 
@@ -121,7 +121,7 @@ While a scan walks the folders, what it has found so far is already on screen, a
 - **Folders not read yet** are shown dimmed, with a size of 0.
 - **Cancel** stops the scan and discards what it found.
 - **One folder or drive again:** right-click it and choose **Rescan this folder**. It is emptied and fills up again while it is read, and everything around it stays on screen. Here **Cancel** puts back what it held before.
-- **MFT scans** show a progress bar instead. The file table lists files in no particular order, so no folder is complete until all of it has been read, which takes seconds.
+- **MFT scans** also show how much of the file table they have read. It lists files in no particular order, so any folder can still grow until all of it has been read, which takes seconds.
 
 ### Settings
 
@@ -209,16 +209,18 @@ cargo clippy --all-targets -- -D warnings
 **MFT parser tests** need no admin rights:
 - They feed the parser hand-built FILE records, plus a small in-memory NTFS volume image.
 - The image checks that reads are aligned. It covers a fragmented `$MFT`, an `$ATTRIBUTE_LIST`, extension records, junctions, and records past the initialized size.
+- Made-up volumes with everything out of the ordinary (stale and circular references, hard links, split records) are read in random order, and must always give the same tree.
 - The parser is also fuzzed.
 
-**Real-data comparisons.** Two further tests compare the MFT scanner with the walker on real files, so they need an **elevated** terminal:
+**Real-data comparisons.** Three further tests run the MFT scanner on real files, so they need an **elevated** terminal. The Windows runner on GitHub has one, so they run for every change:
 
 ```powershell
 cargo test --release --test mft_admin -- --ignored --nocapture
 ```
 
 - **Fixture comparison:** builds a set of test files (hard links, alternate streams, a compressed file, a junction, Unicode names, deep nesting), then requires both scans to match exactly.
-- **System32 comparison:** scans `C:\Windows\System32` both ways and allows at most 0.1% of entries to differ.
+- **System32 comparison:** scans `C:\Windows\System32` both ways and allows at most 0.1% of entries to differ. For files that Windows is writing to, which a walk sees with an old size, it asks for the size of the file itself.
+- **Whole drive:** scans the system drive, and checks that files are reported while the MFT is still being read.
 
 **Screenshots.** The README screenshots are rendered by a headless test from made-up data. To regenerate them after a UI change:
 
@@ -231,7 +233,7 @@ cargo test --lib readme_screenshots -- --ignored   # writes docs/screenshots/*.p
 - **Version numbers** follow [Semantic Versioning](https://semver.org/). The version in `Cargo.toml` is the single source: `rust-dirstat --version` and the window title both show it.
 - **Changelog:** each pull request adds its user-visible changes under **Unreleased** in [CHANGELOG.md](CHANGELOG.md). A release turns those notes into its own section.
 - **Builds:** the [Build and release](.github/workflows/release.yml) workflow runs on every pull request and every push to `main`:
-  - runs clippy, the tests and a release build, on Windows and on Linux (in an Ubuntu 22.04 container, so that the program also runs on older systems);
+  - runs clippy, the tests (on Windows also those of the MFT scanner on the runner's own disk) and a release build, on Windows and on Linux (in an Ubuntu 22.04 container, so that the program also runs on older systems);
   - builds the tar.gz for Linux, unpacks it and checks that the program scans and opens its window;
   - builds the zip and the installer (from [installer/rust-dirstat.iss](installer/rust-dirstat.iss), using a pinned Inno Setup 6);
   - on the Windows runner, installs the latest published release, upgrades it to this build, reinstalls and uninstalls, checking each step;
@@ -257,8 +259,8 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 |---|---|
 | `src/model.rs` | Arena tree (`Tree`, `NodeId`), 24 bytes per item plus its name: bottom-up totals, largest-first order, per-extension stats, growing a folder at a time during a scan, removing an item after a delete, emptying a folder for a rescan |
 | `src/scan/walk.rs` | Parallel `std::fs` walker (rayon), which reports each folder as soon as it has read it. It reads a local disk with at most 8 threads, because more make it slower |
-| `src/scan/assemble.rs` | Builds the tree from what a running scan reports, placing several drives side by side, or fills one folder of a tree that is read again. The window uses it to show a scan while it runs |
-| `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into the tree. |
+| `src/scan/assemble.rs` | Builds the tree from what a running scan of either kind reports, placing several drives side by side, or fills one folder of a tree that is read again. The window uses it to show a scan while it runs |
+| `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into folders while the reading goes on, and reports each item as soon as its place is known. |
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |
 | `src/gui/` | eframe app. `mod.rs` holds its state and puts each frame together |
 | `src/gui/scan_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, comparisons, deletes and exports, updating the app, and file dialogs |
