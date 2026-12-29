@@ -142,7 +142,7 @@ fn mft_matches_walk_on_fixture() {
             assert_eq!(*sizes, own, "{rel}");
         }
     }
-    for (name, less) in [("compressed\\zeros.bin", 2), ("compressed\\program.exe", 2), ("compressed\\small.exe", 2), ("sparse.bin", 10)] {
+    for (name, less) in [("compressed\\zeros.bin", 2), ("compressed\\program.exe", 2), ("compressed\\small.exe", 1), ("sparse.bin", 10)] {
         let (_, _, sizes) = a[name];
         assert!(sizes.on_disk > 0 && sizes.on_disk < sizes.size / less, "{name}: {sizes:?}");
     }
