@@ -86,6 +86,7 @@ tar -xzf rust-dirstat-vX.Y.Z-linux-x64.tar.gz
 
 - **To run it from anywhere,** copy the `rust-dirstat` file to a folder on your PATH, such as `~/.local/bin`.
 - **Systems:** 64-bit x86 with glibc 2.35 or newer, such as Ubuntu 22.04, Debian 12 or Fedora 36, and anything later. The window needs an X11 or Wayland desktop; the command line works without one.
+- **If the window doesn't open** and the terminal says `libxkbcommon-x11.so could not be loaded`, install that library: `libxkbcommon-x11-0` on Ubuntu and Debian, `libxkbcommon-x11` on Fedora and Arch. Most X11 desktops already have it.
 - **File dialogs** come from your desktop, through its portal (`xdg-desktop-portal`), or from `zenity` if there is none.
 
 ### Updates
