@@ -6,6 +6,14 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The highlighted row in the tables no longer flickers when the mouse pointer crosses the lines
+  between the columns or the arrow that opens a folder. It was most visible in a maximized window,
+  where a row is widest.
+- The treemap's tooltip no longer jumps around the pointer when it moves from tile to tile near the
+  bottom of the window, and long paths in it no longer wrap into a narrow column.
+
 ## [0.8.0] - 2026-12-26
 
 ### Added

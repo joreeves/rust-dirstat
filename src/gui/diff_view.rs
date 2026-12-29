@@ -60,6 +60,7 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
                 let e = diff.entry(id);
                 let same = e.status == Status::Same;
                 row.set_selected(view.selected == Some(id));
+                columns.highlight(&mut row);
                 row.col(|ui| {
                     ui.add_space(f32::from(depth) * 16.0);
                     if n.is_dir() && !n.children.is_empty() && (show_identical || e.changes > 0) {
@@ -103,6 +104,7 @@ pub fn table(ui: &mut egui::Ui, diff: &Diff, view: &mut View, show_identical: bo
                         label.on_hover_text(e.status.label());
                     }
                 });
+                columns.note_pointer(&row);
                 let response = row.response();
                 if response.double_clicked() && n.is_dir() {
                     actions.push(Action::Toggle(id));

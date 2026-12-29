@@ -10,7 +10,7 @@
 //! the column behind it. Double-clicking a line puts all columns back to their default widths.
 
 use eframe::egui::{self, CursorIcon, Id, Rect, Sense};
-use egui_extras::{Column, TableBuilder};
+use egui_extras::{Column, TableBuilder, TableRow};
 
 /// What is remembered about a table's columns from frame to frame.
 #[derive(Clone, Default)]
@@ -64,6 +64,9 @@ pub struct Columns {
     left: f32,
     top: f32,
     spacing: f32,
+    row_spacing: f32,
+    /// The row the pointer was in when the last frame was drawn.
+    pointed_at: Option<usize>,
 }
 
 impl Columns {
@@ -80,17 +83,40 @@ impl Columns {
         if state.rest.len() != defaults.len() {
             state = State { rest: defaults.clone(), drag: None };
         }
-        let spacing = ui.spacing().item_spacing.x;
+        let egui::Vec2 { x: spacing, y: row_spacing } = ui.spacing().item_spacing;
         // What the table has for its columns: it keeps room for its scroll bar.
         let room = ui.available_width() - ui.spacing().scroll.allocated_width() - spacing * rest.len() as f32;
         let widths = fit(&state.rest, &mins, room);
         let start = ui.cursor().min;
-        Self { id, mins, defaults, widths, state, left: start.x, top: start.y, spacing }
+        let pointed_at = ui.data_mut(|d| d.remove_temp(id.with("pointed at")));
+        Self { id, mins, defaults, widths, state, left: start.x, top: start.y, spacing, row_spacing, pointed_at }
     }
 
     /// Gives `table` its columns.
     pub fn add_to<'a>(&self, table: TableBuilder<'a>) -> TableBuilder<'a> {
         self.widths.iter().fold(table.resizable(false), |table, &width| table.column(Column::exact(width).clip(true)))
+    }
+
+    /// Highlights `row` if the pointer is in it. Call this before adding the row's cells, and
+    /// [`Self::note_pointer`] after.
+    ///
+    /// The table would do it too, but only while nothing in the row takes the pointer for itself.
+    /// The lines between the columns do, and so does the arrow that opens a folder: the whole row
+    /// flickered whenever the pointer crossed one of them.
+    pub fn highlight(&self, row: &mut TableRow<'_, '_>) {
+        row.set_hovered(self.pointed_at == Some(row.index()));
+    }
+
+    /// Remembers for the next frame whether the pointer is in `row`. (Not while something is being
+    /// dragged, like a line: that isn't about the rows it passes.)
+    pub fn note_pointer(&self, row: &TableRow<'_, '_>) {
+        let cells = row.response();
+        let ctx = &cells.ctx;
+        // Up to the middle of the space around the row, so there is no gap between two rows.
+        let rect = cells.interact_rect.expand2(egui::vec2(self.spacing, self.row_spacing) / 2.0);
+        if cells.enabled() && ctx.dragged_id().is_none() && ctx.rect_contains_pointer(cells.layer_id, rect) {
+            ctx.data_mut(|d| d.insert_temp(self.id.with("pointed at"), row.index()));
+        }
     }
 
     /// The width the columns need as the user sized them, with the first one at its narrowest.
