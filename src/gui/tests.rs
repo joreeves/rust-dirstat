@@ -20,6 +20,7 @@ use crate::scan::{self, Cancelled, Progress};
 use crate::util::{format_count, format_size};
 
 mod flicker;
+mod mft_scan;
 mod screenshots;
 mod settings;
 
@@ -1763,6 +1764,34 @@ fn a_cancelled_or_failed_rescan_puts_the_folder_back_as_it_was() {
     assert_eq!(message.text, format!("Rescan of {} failed: the scan stopped unexpectedly", video_path()));
 }
 
+#[test]
+fn a_scan_that_starts_over_forgets_what_was_selected() {
+    let mut h = idle_harness();
+    let (tx, _progress) = played_scan(&mut h, "X:\\data");
+    found_root(&tx, "X:\\data");
+    found_listing(&tx, 0, 1, vec![file_entry("notes.txt", 300_000), dir_entry("video")]);
+    found_listing(&tx, 1, 2, vec![file_entry("film.mkv", 900_000)]);
+    wait(&mut h, "the treemap", |app| app.treemap.is_current());
+    let (video, film) = (node_named(h.state(), "video"), node_named(h.state(), "film.mkv"));
+    h.state_mut().loaded.as_mut().unwrap().view.zoom = video;
+    let pos = tile_center(&h, film);
+    click_at(&mut h, pos, PointerButton::Primary);
+    assert_eq!(view(h.state()).selected, Some(film));
+
+    // The MFT turns out to be unreadable further on, so the folders are walked instead.
+    found(&tx, scan::Event::Root { part: 0, path: "X:\\data".into(), key: 2 });
+    wait(&mut h, "the empty tree", |app| tree(app).node(tree(app).root()).size == 0);
+    let app = h.state();
+    assert_eq!((view(app).selected, view(app).zoom), (None, tree(app).root()));
+    h.get_by_label("Scanning X:\\data");
+    found_listing(&tx, 2, 3, vec![file_entry("notes.txt", 200_000), dir_entry("video")]);
+    found_listing(&tx, 3, 4, vec![file_entry("film.mkv", 900_000)]);
+    finish_scan(&tx, Ok(()));
+    wait(&mut h, "the finished scan", scanned);
+    assert_eq!(child_names(h.state(), tree(h.state()).root()), ["video", "notes.txt"]);
+    assert_eq!(tree(h.state()).node(tree(h.state()).root()).size, 1_100_000);
+}
+
 /// Frame times while a real scan grows the tree on screen, and how far the window lags behind
 /// the scan: `DIRSTAT_LIVE_SCAN_DIR=<folder> cargo test --release --lib live_scan_cost -- --ignored --nocapture`.
 #[test]
@@ -1775,6 +1804,11 @@ fn live_scan_cost() {
         .with_accessibility_check(false)
         .allow_missing_glyphs()
         .build_eframe(move |cc| app(cc, vec![dir], Method::Walk));
+    measure_live_scan(&mut h);
+}
+
+/// Draws the scan that has just started until it is done, and prints how that went.
+fn measure_live_scan(h: &mut Harness<'_, App>) {
     let start = Instant::now();
     let (mut times, mut first_shown) = (Vec::new(), None);
     // When the treemap first had an image, and how many different ones it showed.

@@ -135,7 +135,7 @@ pub fn scan_events(
     progress: &Progress,
     sink: &(dyn Fn(Event) + Sync),
 ) -> anyhow::Result<()> {
-    scan_into(paths, method, progress, &Feed::new(sink, paths.len()))
+    scan_into(paths, method, progress, &Feed::new(sink))
 }
 
 /// Walks the single folder `path`, sending `sink` what it finds while it runs. Used to read a
@@ -145,7 +145,7 @@ pub fn scan_events(
 /// It doesn't check first that the folder exists: one that can't be read ends up empty and
 /// marked unreadable.
 pub fn walk_folder_events(path: &Path, progress: &Progress, sink: &(dyn Fn(Event) + Sync)) -> Result<(), Cancelled> {
-    walk::walk(path, 0, progress, &Feed::new(sink, 1))
+    walk::walk(path, 0, progress, &Feed::new(sink))
 }
 
 /// Most events that wait to be added to the tree. A scan that is further ahead than that
@@ -168,7 +168,7 @@ fn collect<E>(paths: &[PathBuf], report: impl FnOnce(&Feed) -> Result<(), E>) ->
             // Only fails if the other thread has panicked, which `join` passes on.
             let _ = tx.send(event);
         };
-        let reported = report(&Feed::new(&sink, paths.len()));
+        let reported = report(&Feed::new(&sink));
         drop(tx);
         let (mut tree, assembly) = assembling.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         reported?;
@@ -214,17 +214,14 @@ fn scan_part(part: usize, path: &Path, method: Method, progress: &Progress, feed
         Method::Walk => walk(None)?,
         // There's no MFT scan that could have been: nothing to try, or to explain.
         Method::Auto if !mft::SUPPORTED => walk(None)?,
-        Method::Mft => {
-            let tree = mft::scan(path, progress).map_err(|e| match e {
-                mft::MftError::Cancelled => anyhow::Error::new(Cancelled),
-                other => anyhow::anyhow!("MFT scan failed: {other}"),
-            })?;
-            feed.whole(part, tree)
-        }
+        Method::Mft => mft::scan(path, part, progress, feed).map_err(|e| match e {
+            mft::MftError::Cancelled => anyhow::Error::new(Cancelled),
+            other => anyhow::anyhow!("MFT scan failed: {other}"),
+        })?,
         Method::Auto => {
             let saved = progress.counters();
-            match mft::scan(path, progress) {
-                Ok(tree) => feed.whole(part, tree),
+            match mft::scan(path, part, progress, feed) {
+                Ok(info) => info,
                 Err(err) if !err.should_fallback() => return Err(Cancelled.into()),
                 Err(err) => {
                     progress.restore_counters(saved);

@@ -10,6 +10,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use dirstat::model::Tree;
 use dirstat::platform;
@@ -39,6 +42,8 @@ fn elevated_or_skip() -> bool {
     if platform::is_elevated() {
         true
     } else {
+        // On GitHub it always is, and nobody would notice there if the tests did nothing.
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "not elevated");
         eprintln!("skipped: not elevated (run from an administrator terminal)");
         false
     }
@@ -155,4 +160,39 @@ fn mft_matches_walk_on_system32() {
     }
     assert!(common.len() as f64 >= b.len() as f64 * 0.99, "most walked entries should be found by the MFT scan");
     assert!(differ.len() as f64 <= common.len() as f64 * 0.001, "more than 0.1% of entries differ");
+}
+
+#[test]
+#[ignore]
+fn a_whole_drive_is_reported_while_it_is_read() {
+    if !elevated_or_skip() {
+        return;
+    }
+    let drive = PathBuf::from(std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()) + "\\");
+    let progress = Progress::new();
+    let start = Instant::now();
+    // For every report with something in it: when it came, how much of the MFT had been read,
+    // and how many items it was about.
+    let reports = Mutex::new(Vec::new());
+    let sink = |event| {
+        if let scan::Event::Listing(listing) = event
+            && !listing.entries.is_empty()
+        {
+            reports.lock().unwrap().push((start.elapsed(), progress.records_done.load(Ordering::Relaxed), listing.entries.len()));
+        }
+    };
+    scan::scan_events(std::slice::from_ref(&drive), Method::Mft, &progress, &sink).expect("MFT scan");
+    let (elapsed, reports) = (start.elapsed(), reports.into_inner().unwrap());
+    let total = progress.records_total.load(Ordering::Relaxed);
+    let items: usize = reports.iter().map(|r| r.2).sum();
+    let while_reading: usize = reports.iter().filter(|r| r.1 < total).map(|r| r.2).sum();
+    println!(
+        "{}: {items} items in {total} records, in {elapsed:?}; the first after {:?}, {}% before the last record was read",
+        drive.display(),
+        reports[0].0,
+        while_reading * 100 / items
+    );
+    let [files, dirs, bytes] = progress.counters();
+    assert!(files > 10_000 && dirs > 1_000 && bytes > 1_000_000_000, "{files} files, {dirs} folders, {bytes} bytes");
+    assert!(while_reading * 2 > items, "only {while_reading} of {items} items were reported while the MFT was being read");
 }

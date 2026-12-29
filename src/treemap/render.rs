@@ -60,9 +60,9 @@ pub fn render_with(
     }
 }
 
-/// The threads that draw the image. They are the treemap's own: an MFT scan keeps rayon's shared
-/// threads busy, and work handed to them from outside waits until they have nothing left of
-/// their own, so the treemap would get no image until the scan was over.
+/// The threads that draw the image. They are the treemap's own: work handed to rayon's shared
+/// threads waits until they have nothing left of their own, so whatever keeps those busy for a
+/// while would keep the treemap from getting an image.
 /// (`None` if the threads couldn't be started; then the shared ones have to do.)
 fn workers() -> Option<&'static rayon::ThreadPool> {
     static WORKERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
@@ -229,7 +229,7 @@ mod tests {
         use std::sync::{Arc, mpsc};
         use std::time::{Duration, Instant};
 
-        // Keep every one of rayon's shared threads busy, as an MFT scan does.
+        // Keep every one of rayon's shared threads busy.
         let (busy, release) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
         let threads = rayon::current_num_threads();
         for _ in 0..threads {

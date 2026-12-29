@@ -6,6 +6,21 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **An MFT scan now also shows what it has found while it runs.** The tree, the file types and the
+  treemap keep growing until it is done, as they already did for a scan that walks the folders.
+  Until now there was only a progress bar.
+- It reads the file table from front to back and with the number of threads that **⚙ Settings**
+  shows. That suits hard disks better, and leaves more of the computer free.
+- Growing the tree on screen takes less work, and the window catches up faster when a scan is
+  ahead of it.
+
+### Fixed
+
+- A file on an NTFS drive whose name isn't valid Unicode can no longer be opened or deleted from an
+  MFT scan, just like from a folder walk: the name shown could be that of another file.
+
 ## [0.8.1] - 2026-12-29
 
 ### Fixed

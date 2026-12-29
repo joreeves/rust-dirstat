@@ -12,13 +12,11 @@ use crate::util::paths_label;
 #[derive(Debug)]
 pub enum Event {
     /// Location number `part` is about to be reported folder by folder. `key` stands for its
-    /// top folder in the [`Listing`]s that follow.
+    /// top folder in the [`Listing`]s that follow. If the location has been announced before,
+    /// it is being scanned again in another way, and what was reported of it doesn't count.
     Root { part: usize, path: PathBuf, key: u32 },
-    /// The contents of one folder.
+    /// The contents of one folder, or some of them.
     Listing(Listing),
-    /// The whole tree at once. Only an MFT scan of a single location sends this: its tree is
-    /// complete before anything can be shown, so it is handed over as it is.
-    Whole(Box<Tree>),
     /// Location number `part` has been scanned completely.
     Done { part: usize, info: ScanInfo },
     /// One of several locations could not be scanned, and why.
@@ -26,7 +24,8 @@ pub enum Event {
 }
 
 /// Most entries sent in one [`Listing`]. A folder with more is reported in several parts, so
-/// that whoever shows the tree as it grows never has to add a huge folder in one go.
+/// that whoever shows the tree as it grows never has to add a huge folder in one go. (A scan of
+/// the MFT comes across the files of a folder bit by bit, so there most have several parts.)
 pub const LISTING_CHUNK: usize = 4096;
 
 /// The contents of one folder, or the next part of them.
@@ -46,15 +45,13 @@ pub struct Feed<'a> {
     sink: &'a (dyn Fn(Event) + Sync),
     /// The next unused folder key.
     keys: AtomicU32,
-    /// There is only one location, so an MFT scan can hand over its tree whole.
-    alone: bool,
 }
 
 impl<'a> Feed<'a> {
-    /// A feed into `sink` for a scan of `locations` locations. The scan calls `sink` from
-    /// several threads, but always for a folder before anything inside it.
-    pub fn new(sink: &'a (dyn Fn(Event) + Sync), locations: usize) -> Self {
-        Self { sink, keys: AtomicU32::new(0), alone: locations == 1 }
+    /// A feed into `sink`. The scan calls it from several threads, but always for a folder
+    /// before anything inside it.
+    pub fn new(sink: &'a (dyn Fn(Event) + Sync)) -> Self {
+        Self { sink, keys: AtomicU32::new(0) }
     }
 
     pub fn send(&self, event: Event) {
@@ -72,46 +69,6 @@ impl<'a> Feed<'a> {
         let key = self.reserve_keys(1);
         self.send(Event::Root { part, path: path.to_path_buf(), key });
         key
-    }
-
-    /// Reports a tree that was read all at once (from the MFT) for location `part`, and returns
-    /// how it was scanned.
-    pub fn whole(&self, part: usize, tree: Tree) -> ScanInfo {
-        let info = tree.info.clone();
-        if self.alone {
-            self.send(Event::Whole(Box::new(tree)));
-        } else {
-            self.replay(part, &tree);
-        }
-        info
-    }
-
-    /// Reports a finished tree folder by folder, so it can be placed beside other locations.
-    fn replay(&self, part: usize, tree: &Tree) {
-        let mut stack = vec![(tree.root(), self.root(part, tree.root_path()))];
-        while let Some((id, key)) = stack.pop() {
-            let node = tree.node(id);
-            // An empty folder is reported too: that says it has been read.
-            let parts: Vec<&[NodeId]> = match node.children.is_empty() {
-                true => vec![&[]],
-                false => node.children.chunks(LISTING_CHUNK).collect(),
-            };
-            for part in parts {
-                let subdirs = part.iter().filter(|&&c| tree.node(c).is_dir());
-                let first_subdir = self.reserve_keys(subdirs.clone().count());
-                stack.extend(subdirs.zip(first_subdir..).map(|(&c, key)| (c, key)));
-                let entries = part.iter().map(|&c| {
-                    let n = tree.node(c);
-                    Entry { name: n.name().to_string(), size: n.size, flags: n.flags }
-                });
-                self.send(Event::Listing(Listing {
-                    dir: key,
-                    first_subdir,
-                    unreadable: node.is_unreadable(),
-                    entries: entries.collect(),
-                }));
-            }
-        }
     }
 }
 
@@ -174,13 +131,17 @@ impl Assembly {
         self.folders[key] = node;
     }
 
-    /// Adds what `event` reports to `tree`. Afterwards the totals in the tree are right, but
-    /// [`Self::settle`] must run before the tree is read.
+    /// Adds what `event` reports to `tree`. [`Self::settle`] must run before the tree is read.
     pub fn apply(&mut self, tree: &mut Tree, event: Event) {
         match event {
             Event::Root { part, path, key } => {
+                let before = self.roots.get(part).and_then(Option::as_ref).map(|&(node, _)| node);
                 let node = if let Some(folder) = self.within {
                     folder
+                } else if let Some(node) = before {
+                    tree.settle();
+                    tree.empty(node);
+                    node
                 } else if self.multi {
                     let name = path.display().to_string();
                     tree.add_listing(tree.root(), false, [Entry { name, size: 0, flags: flags::DIR }])
@@ -206,14 +167,13 @@ impl Assembly {
                     }
                 }
             }
-            Event::Whole(whole) => *tree = *whole,
             Event::Done { part, info } => self.done.push((part, info)),
             Event::Skipped(reason) => self.skipped.push(reason),
         }
     }
 
-    /// Puts `tree` in order after one or more [`Self::apply`] calls. Cheap enough to call
-    /// after every batch of events.
+    /// Puts `tree` in order, and makes its totals right, after one or more [`Self::apply`]
+    /// calls. Cheap enough to call after every batch of events.
     pub fn settle(&mut self, tree: &mut Tree) {
         tree.settle();
     }
@@ -271,7 +231,6 @@ impl Assembly {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
     use std::time::Duration;
 
     use super::*;
@@ -436,74 +395,36 @@ mod tests {
         assert_eq!(tree.info.note.as_deref(), Some("slow; Q:\\ skipped: not a directory"));
     }
 
-    /// A tree read from the MFT, as [`Feed::whole`] gets it.
-    fn mft_tree() -> Tree {
-        let mut tree = Tree::new("E:\\");
-        let root = tree.root();
-        let meta = tree.add_child(root, "<NTFS metadata>", 0, flags::DIR | flags::GROUP);
-        tree.add_child(meta, "$MFT", 4096, 0);
-        let docs = tree.add_child(root, "Docs", 0, flags::DIR);
-        tree.add_child(docs, "a.txt", 100, 0);
-        let sub = tree.add_child(docs, "Sub", 0, flags::DIR);
-        tree.add_child(sub, "deep.dat", 5000, 0);
-        tree.add_child(root, "Junction", 0, flags::LINK);
-        tree.add_child(root, "big.iso", 1_000_000, 0);
-        tree.finalize();
-        tree.info.method = "MFT";
-        tree.info.bad_records = 2;
-        tree
-    }
-
-    /// Runs `report` against a feed for `paths` and assembles what it sends.
-    fn assemble(paths: &[PathBuf], report: impl FnOnce(&Feed)) -> Tree {
-        let state = Mutex::new(Assembly::new(paths));
-        let sink = |event| {
-            let (tree, assembly) = &mut *state.lock().unwrap();
-            assembly.apply(tree, event);
-        };
-        report(&Feed::new(&sink, paths.len()));
-        let (mut tree, assembly) = state.into_inner().unwrap();
-        assembly.finish(&mut tree);
-        tree
-    }
-
     #[test]
-    fn a_single_mft_tree_is_handed_over_whole() {
-        let tree = assemble(&[PathBuf::from("E:\\")], |feed| {
-            let info = feed.whole(0, mft_tree());
-            feed.send(Event::Done { part: 0, info });
-        });
-        assert_eq!(outline(&tree), outline(&mft_tree()));
-        assert_eq!((tree.info.method, tree.info.bad_records), ("MFT", 2));
-    }
-
-    #[test]
-    fn an_mft_tree_beside_another_location_is_replayed_unchanged() {
-        let paths = [PathBuf::from("E:\\"), PathBuf::from("F:\\")];
-        let tree = assemble(&paths, |feed| {
-            let info = feed.whole(0, mft_tree());
-            feed.send(Event::Done { part: 0, info });
-            let key = feed.root(1, Path::new("F:\\"));
-            feed.send(listing(key, feed.reserve_keys(0), vec![file("f.bin", 7)]));
-            feed.send(Event::Done { part: 1, info: walked(None) });
-        });
-        assert_eq!(names(&tree, tree.root()), ["E:\\", "F:\\"]);
-        let e = tree.node(tree.root()).children[0];
-        // Below its own node, the replayed tree is the original: same items, totals and order.
-        let below = |tree: &Tree, id: NodeId| -> Vec<String> {
-            tree.preorder(id, None)
-                .skip(1)
-                .map(|(id, depth)| {
-                    let n = tree.node(id);
-                    format!("{depth} {} {} {} {} {:#x}", n.name(), n.size, n.files, n.dirs, n.flags)
-                })
-                .collect()
-        };
-        let original = mft_tree();
-        assert_eq!(below(&tree, e), below(&original, original.root()));
-        assert_eq!(tree.path_of(find(&tree, "$MFT")).unwrap(), Path::new("E:\\").join("$MFT"));
-        assert_eq!(tree.path_of(find(&tree, "deep.dat")).unwrap(), Path::new("E:\\").join("Docs/Sub/deep.dat"));
-        assert_eq!((tree.info.method, tree.info.bad_records), ("MFT + walk", 2));
-        assert_eq!(tree.node(tree.root()).size, 4096 + 100 + 5000 + 1_000_000 + 7);
+    fn a_location_that_is_announced_again_starts_over() {
+        for others in [vec![], vec![PathBuf::from("D:\\")]] {
+            let paths: Vec<PathBuf> = std::iter::once(PathBuf::from("C:\\")).chain(others).collect();
+            let events = |failed: bool| {
+                let (mut tree, mut assembly) = Assembly::new(&paths);
+                let mut key = 0;
+                if failed {
+                    assembly.apply(&mut tree, Event::Root { part: 0, path: "C:\\".into(), key });
+                    assembly.apply(&mut tree, listing(key, 1, vec![file("big.bin", 900), dir("Users")]));
+                    assembly.settle(&mut tree);
+                    assembly.apply(&mut tree, listing(1, 2, vec![file("a.txt", 5)]));
+                    key = 2;
+                }
+                assembly.apply(&mut tree, Event::Root { part: 0, path: "C:\\".into(), key });
+                assembly.apply(&mut tree, listing(key, key + 1, vec![dir("Users"), file("small.bin", 3)]));
+                assembly.apply(&mut tree, listing(key + 1, key + 2, vec![file("b.txt", 7)]));
+                assembly.apply(&mut tree, Event::Done { part: 0, info: walked(Some("MFT unavailable")) });
+                if paths.len() > 1 {
+                    assembly.apply(&mut tree, Event::Root { part: 1, path: "D:\\".into(), key: key + 2 });
+                    assembly.apply(&mut tree, listing(key + 2, key + 3, vec![file("movie.mkv", 1000)]));
+                    assembly.apply(&mut tree, Event::Done { part: 1, info: walked(None) });
+                }
+                assembly.finish(&mut tree);
+                tree
+            };
+            let (again, once) = (events(true), events(false));
+            assert_eq!(outline(&again), outline(&once));
+            assert_eq!(again.path_of(find(&again, "b.txt")).unwrap(), Path::new("C:\\").join("Users/b.txt"));
+            assert_eq!(again.info.note, once.info.note);
+        }
     }
 }

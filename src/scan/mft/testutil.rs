@@ -64,6 +64,21 @@ impl RecordBuilder {
         self.resident(ATTR_FILE_NAME, "", &v)
     }
 
+    /// Adds an `$ATTRIBUTE_LIST` that says which record each `(type, lowest VCN)` is in.
+    pub fn attribute_list(&mut self, entries: &[(u32, u64, FileRef)]) -> &mut Self {
+        let mut list = Vec::new();
+        for (type_code, vcn, record) in entries {
+            let mut e = [0u8; 0x20];
+            e[0..4].copy_from_slice(&type_code.to_le_bytes());
+            e[4..6].copy_from_slice(&0x20u16.to_le_bytes());
+            e[7] = 0x1A;
+            e[8..16].copy_from_slice(&vcn.to_le_bytes());
+            e[16..24].copy_from_slice(&record.0.to_le_bytes());
+            list.extend(e);
+        }
+        self.resident(ATTR_ATTRIBUTE_LIST, "", &list)
+    }
+
     pub fn resident_data(&mut self, name: &str, value: &[u8]) -> &mut Self {
         self.resident(ATTR_DATA, name, value)
     }
@@ -192,6 +207,96 @@ const CLUSTER: usize = 4096;
 const RS: usize = 1024;
 const TOTAL_CLUSTERS: usize = 256;
 
+/// The serial number of the volumes made here.
+pub const SERIAL: u64 = 0xABCD_1234;
+
+/// Writes the boot sector of volume `img`, whose MFT starts at cluster `mft_lcn`.
+fn boot_sector(img: &mut [u8], mft_lcn: u64) {
+    let sectors = (img.len() / SECTOR) as u64;
+    img[3..11].copy_from_slice(b"NTFS    ");
+    img[0x0B..0x0D].copy_from_slice(&(SECTOR as u16).to_le_bytes());
+    img[0x0D] = (CLUSTER / SECTOR) as u8;
+    img[0x28..0x30].copy_from_slice(&sectors.to_le_bytes());
+    img[0x30..0x38].copy_from_slice(&mft_lcn.to_le_bytes());
+    img[0x40] = 0xF6;
+    img[0x48..0x50].copy_from_slice(&SERIAL.to_le_bytes());
+    img[0x1FE] = 0x55;
+    img[0x1FF] = 0xAA;
+}
+
+/// A volume that holds nothing but an MFT with `records` records, laid out the way a disk that
+/// has been in use for a while is: most files are close behind their folder, some are far from
+/// it, and a few come before it. On average a file is in the sixth folder down. One file in 64
+/// has its size in an extension record.
+/// Takes 1 KB of memory per record.
+pub fn big_volume(records: u32) -> AlignedMemVolume {
+    use rayon::prelude::*;
+
+    /// Each block of so many records has folders in one another, five in each. The first one is
+    /// in the first one of an earlier block.
+    const BLOCK: u32 = 1024;
+    const EXTS: [&str; 12] = ["dll", "txt", "jpg", "rs", "json", "exe", "png", "xml", "log", "js", "bin", "h"];
+    let hash = |n: u32| u64::from(n).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (u64::from(n) << 7);
+    let folder_below = |limit: u32, h: u64| ((h >> 20) as u32 % (limit / 8).max(1) * 8).max(BLOCK);
+    let run = encode_runs(&[Run { len: 1, lcn: Some(1) }]);
+    let clusters = (records as usize * RS).div_ceil(CLUSTER);
+    let mft_run = encode_runs(&[Run { len: clusters as u64, lcn: Some(1) }]);
+    let build = |n: u32| -> Option<RecordBuilder> {
+        let h = hash(n);
+        let size = (h >> 8) % (1 << (h >> 40 & 31).max(1));
+        let mut rb = RecordBuilder::new(RS, n, 1);
+        match n {
+            0 => {
+                let bytes = u64::from(records) * RS as u64;
+                rb.file_name(5, 1, 3, "$MFT", 0, 0).non_resident_data("", 0, clusters as u64 - 1, bytes, bytes, bytes, None, &mft_run);
+            }
+            5 => {
+                rb.flags(RECORD_IN_USE | RECORD_IS_DIRECTORY).file_name(5, 1, 3, ".", 0x16, 0);
+            }
+            _ if n < BLOCK => return None,
+            _ if n.is_multiple_of(8) => {
+                let (block, folder) = (n / BLOCK, n % BLOCK / 8);
+                let parent = match h >> 56 & 31 {
+                    _ if n == BLOCK * block && block <= 12 => 5,
+                    _ if n == BLOCK * block => (block - 1) / 12 * BLOCK,
+                    0 => ((h >> 16) as u32 % (records / BLOCK).max(2) * BLOCK).max(BLOCK), // often further on
+                    _ => block * BLOCK + (folder - 1) / 5 * 8,
+                };
+                rb.flags(RECORD_IN_USE | RECORD_IS_DIRECTORY).file_name(parent.into(), 1, 1, &format!("folder {n:x}"), 0x10, 0);
+            }
+            _ if n % 64 == 63 => {
+                rb.base(FileRef::new(u64::from(n) - 1, 1)).non_resident_data("", 0, 0, size, size, size, None, &run);
+            }
+            _ => {
+                let parent = match h >> 56 & 31 {
+                    0 => folder_below(records, h),
+                    1..=4 => folder_below(n, h),
+                    _ => n / 8 * 8,
+                };
+                let name = format!("some file {n:x}.{}", EXTS[(h >> 12) as usize % EXTS.len()]);
+                if n % 64 == 62 {
+                    let elsewhere = FileRef::new(u64::from(n) + 1, 1);
+                    rb.attribute_list(&[(ATTR_FILE_NAME, 0, FileRef::new(n.into(), 1)), (ATTR_DATA, 0, elsewhere)]);
+                    rb.file_name(parent.into(), 1, 1, &name, 0x20, 0);
+                } else if n % 4 == 1 {
+                    rb.file_name(parent.into(), 1, 1, &name, 0x20, 0).resident_data("", &[1; 200]);
+                } else {
+                    rb.file_name(parent.into(), 1, 1, &name, 0x20, 0).non_resident_data("", 0, 0, size, size, size, None, &run);
+                }
+            }
+        }
+        Some(rb)
+    };
+    let mut img = vec![0u8; (1 + clusters) * CLUSTER];
+    boot_sector(&mut img, 1);
+    img[CLUSTER..].par_chunks_mut(RS).take(records as usize).enumerate().for_each(|(n, slot)| {
+        if let Some(rb) = build(n as u32) {
+            slot.copy_from_slice(&rb.build());
+        }
+    });
+    AlignedMemVolume::new(img, SECTOR)
+}
+
 /// A 1 MiB volume image with a fragmented MFT (three extents, one of them listed only in an
 /// extension record through `$ATTRIBUTE_LIST`) and a small directory tree:
 ///
@@ -204,16 +309,7 @@ const TOTAL_CLUSTERS: usize = 256;
 pub fn sample_volume() -> AlignedMemVolume {
     let mut img = vec![0u8; TOTAL_CLUSTERS * CLUSTER];
 
-    // Boot sector.
-    img[3..11].copy_from_slice(b"NTFS    ");
-    img[0x0B..0x0D].copy_from_slice(&(SECTOR as u16).to_le_bytes());
-    img[0x0D] = (CLUSTER / SECTOR) as u8;
-    img[0x28..0x30].copy_from_slice(&((TOTAL_CLUSTERS * CLUSTER / SECTOR) as u64).to_le_bytes());
-    img[0x30..0x38].copy_from_slice(&100u64.to_le_bytes());
-    img[0x40] = 0xF6;
-    img[0x48..0x50].copy_from_slice(&0xABCD_1234u64.to_le_bytes());
-    img[0x1FE] = 0x55;
-    img[0x1FF] = 0xAA;
+    boot_sector(&mut img, 100);
 
     // MFT extents: VCN 0-3 -> LCN 100, VCN 4-5 -> LCN 40 (negative delta), VCN 6-7 -> LCN 60.
     let map = |vcn: usize| -> usize {
@@ -231,19 +327,13 @@ pub fn sample_volume() -> AlignedMemVolume {
     };
 
     let first_runs = encode_runs(&[Run { len: 4, lcn: Some(100) }, Run { len: 2, lcn: Some(40) }]);
-    let mut attr_list = Vec::new();
-    for (type_code, vcn, rec) in [(0x30u32, 0u64, 0u64), (0x80, 0, 0), (0x80, 6, 16)] {
-        let mut e = vec![0u8; 0x20];
-        e[0..4].copy_from_slice(&type_code.to_le_bytes());
-        e[4..6].copy_from_slice(&0x20u16.to_le_bytes());
-        e[7] = 0x1A;
-        e[8..16].copy_from_slice(&vcn.to_le_bytes());
-        e[16..24].copy_from_slice(&FileRef::new(rec, 1).0.to_le_bytes());
-        attr_list.extend(e);
-    }
     let mut mft = RecordBuilder::new(RS, 0, 1);
     mft.flags(RECORD_IN_USE)
-        .resident(ATTR_ATTRIBUTE_LIST, "", &attr_list)
+        .attribute_list(&[
+            (ATTR_FILE_NAME, 0, FileRef::new(0, 1)),
+            (ATTR_DATA, 0, FileRef::new(0, 1)),
+            (ATTR_DATA, 6, FileRef::new(16, 1)),
+        ])
         .file_name(5, 5, 3, "$MFT", 0, 0)
         .non_resident_data("", 0, 5, 32768, 32768, 28 * 1024, None, &first_runs);
     put(&mft);
