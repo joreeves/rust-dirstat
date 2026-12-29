@@ -15,6 +15,7 @@ use super::scan_job::ScanMessage;
 use super::screens::drive_label;
 use super::*;
 use crate::diff::Side;
+use crate::model::{Measure, Sizes, flags};
 use crate::platform::{FILE_MANAGER, IGNORES_CASE, TRASH};
 use crate::scan::{self, Cancelled, Progress};
 use crate::util::{format_count, format_size};
@@ -593,7 +594,9 @@ fn scan_populates_tree_types_and_status() {
     h.get_by_label(".bin");
     h.get_by_label(".dat");
     // Status bar summary.
-    h.get_by_label_contains(&format!("{}  •  4 files  •  2 folders", format_size(1_000_000)));
+    let sizes = tree(app).node(tree(app).root()).sizes();
+    assert!((1_000_000..1_100_000).contains(&sizes.on_disk), "{sizes:?}");
+    h.get_by_label_contains(&format!("{} ({} on disk)  •  4 files  •  2 folders", format_size(1_000_000), format_size(sizes.on_disk)));
 }
 
 #[test]
@@ -817,7 +820,7 @@ fn a_whole_drive_cannot_be_deleted_with_the_delete_key() {
     let drive = if cfg!(windows) { "D:\\" } else { "/" };
     let mut t = Tree::virtual_root("both");
     let root = t.root();
-    let entry = |name: &str, size, flags| Entry { name: name.into(), size, flags };
+    let entry = |name: &str, size: u64, flags| Entry { name: name.into(), sizes: size.into(), flags };
     let first = t.add_listing(root, false, [entry(drive, 0, flags::DIR), entry("<Orphaned>", 0, flags::DIR | flags::NO_PATH)]);
     let file = t.add_listing(first, false, [entry("a.txt", 5, 0)]);
     t.settle();
@@ -864,7 +867,7 @@ fn drives_are_read_again_when_the_window_gets_the_focus() {
 #[test]
 fn the_status_bar_keeps_a_long_path_short() {
     use crate::model::{Entry, flags};
-    let entry = |name: String, size, flags| Entry { name, size, flags };
+    let entry = |name: String, size: u64, flags| Entry { name, sizes: size.into(), flags };
     let mut t = Tree::new(if cfg!(windows) { "D:\\data" } else { "/data" });
     let mut at = t.root();
     for i in 0..12 {
@@ -1318,11 +1321,11 @@ fn found_listing(tx: &mpsc::Sender<ScanMessage>, dir: u32, first_subdir: u32, en
 }
 
 fn file_entry(name: &str, size: u64) -> crate::model::Entry {
-    crate::model::Entry { name: name.into(), size, flags: 0 }
+    crate::model::Entry { name: name.into(), sizes: size.into(), flags: 0 }
 }
 
 fn dir_entry(name: &str) -> crate::model::Entry {
-    crate::model::Entry { name: name.into(), size: 0, flags: crate::model::flags::DIR }
+    crate::model::Entry { name: name.into(), sizes: 0.into(), flags: crate::model::flags::DIR }
 }
 
 fn finish_scan(tx: &mpsc::Sender<ScanMessage>, result: anyhow::Result<()>) {
@@ -1361,7 +1364,7 @@ fn a_scan_shows_its_tree_while_it_runs() {
     // Progress stays on screen above the tree, and the totals say they aren't final.
     h.get_by_label("Scanning X:\\data");
     h.get_by_label("Cancel");
-    h.get_by_label_contains(&format!("{}  •  2 files  •  2 folders  •  so far", format_size(500_000)));
+    h.get_by_label_contains(&format!("{0} ({0} on disk)  •  2 files  •  2 folders  •  so far", format_size(500_000)));
 
     // A folder further down fills up: it moves to the top, and gets its tile.
     found_listing(&tx, 2, 3, vec![file_entry("film.mkv", 900_000)]);
@@ -1543,6 +1546,68 @@ fn a_change_waits_while_something_else_reads_the_tree() {
     assert_eq!(on_screen(h.state()), shown);
 }
 
+/// `online\film.mp4`, which takes up nothing on the disk, and `local.zip` and `notes.txt`, which do.
+fn partly_online() -> Tree {
+    let mut t = Tree::new("D:\\");
+    let online = t.add_child(t.root(), "online", 0, flags::DIR);
+    t.add_child(online, "film.mp4", Sizes { size: 900_000, on_disk: 0 }, 0);
+    t.add_child(t.root(), "local.zip", Sizes { size: 500_000, on_disk: 200_704 }, 0);
+    t.add_child(t.root(), "notes.txt", Sizes { size: 100_000, on_disk: 102_400 }, 0);
+    t.finalize();
+    t
+}
+
+#[test]
+fn everything_goes_by_the_size_that_is_chosen() {
+    let mut h = start_with_tree(partly_online());
+    let root = tree(h.state()).root();
+    let [film, local] = ["film.mp4", "local.zip"].map(|name| node_named(h.state(), name));
+    assert_eq!(child_names(h.state(), root), ["online", "local.zip", "notes.txt"]);
+    assert_eq!(largest_ext(h.state()), "mp4");
+    let area = |h: &Harness<'_, App>, id| h.state().treemap.tile_rect(tree(h.state()), id).map(|r| r.area());
+    let before = area(&h, local).unwrap();
+    // Both sizes of everything are on screen, whichever counts.
+    h.get_by_label_contains("1.43 MiB (296 KiB on disk)");
+    h.get_by_label("196 KiB");
+
+    // The list next to "Measure by:" has the two.
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).next().unwrap().click();
+    h.run_steps(2);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "On disk").click();
+    h.run_steps(2);
+    wait(&mut h, "the treemap by size on disk", |app| tree(app).measure() == Measure::Disk && app.treemap.is_current());
+    assert_eq!(child_names(h.state(), root), ["local.zip", "notes.txt", "online"]);
+    assert_eq!(largest_ext(h.state()), "zip");
+    let shown = tree_of(&h);
+    h.state_mut().loaded.as_mut().unwrap().view.reveal(&shown, local);
+    drop(shown);
+    h.run_steps(2);
+    h.get_by_label("(196 KiB on disk)");
+    assert!(area(&h, film).is_none(), "nothing on the disk, so nothing in the treemap");
+    assert!(area(&h, local).unwrap() > 1.5 * before, "two thirds of it instead of a third");
+    assert_eq!(h.get_all_by_label("On disk").count(), 2, "the file types follow too");
+    h.get_by_label_contains("1.43 MiB (296 KiB on disk)");
+}
+
+#[test]
+fn the_other_size_waits_until_nothing_reads_the_tree() {
+    let mut h = start_with_tree(partly_online());
+    let (ctx, online) = (h.ctx.clone(), node_named(h.state(), "online"));
+    h.state_mut().apply(Action::Zoom(online), &ctx);
+    wait(&mut h, "the zoomed treemap", |app| app.treemap.is_showing(online) && app.treemap.is_current());
+    let reader = h.state().loaded.as_ref().unwrap().tree.clone();
+    h.state_mut().apply(Action::MeasureBy(Measure::Disk), &ctx);
+    h.run_steps(3);
+    assert_eq!(tree(h.state()).measure(), Measure::Size);
+    drop(reader);
+    h.run_steps(2);
+    assert_eq!(tree(h.state()).measure(), Measure::Disk);
+    // The folder in the treemap has nothing to show by this size.
+    assert_eq!(view(h.state()).zoom, tree(h.state()).root());
+    h.state_mut().apply(Action::Zoom(online), &ctx);
+    assert_eq!(view(h.state()).zoom, tree(h.state()).root());
+}
+
 #[test]
 fn a_waiting_rescan_is_forgotten_when_another_tree_is_shown() {
     let fx = fixture();
@@ -1674,7 +1739,7 @@ fn a_rescanned_folder_grows_back_while_the_rest_stays() {
     h.get_by_label("File types");
     h.get_by_label("📄 notes.txt");
     h.get_by_label("📁 photos");
-    h.get_by_label_contains(&format!("{}  •  2 files  •  2 folders  •  so far", format_size(350_000)));
+    h.get_by_label_contains(&format!("{0} ({0} on disk)  •  2 files  •  2 folders  •  so far", format_size(350_000)));
     let app = h.state();
     assert!(app.scan.is_some() && view(app).scanning);
     assert!(tree(app).node(video).is_pending() && !tree(app).is_reachable(old_film));
@@ -1716,7 +1781,7 @@ fn a_rescanned_folder_grows_back_while_the_rest_stays() {
     assert_eq!(tree(app).node(tree(app).root()).size, 1_650_000);
     assert_eq!(tree(app).path_of(node_named(app, "new.mp4")).unwrap(), Path::new("X:\\data").join("video/clips/new.mp4"));
     assert!(app.message.as_ref().is_some_and(|m| m.text == format!("Rescanned {}", video_path()) && !m.error));
-    h.get_by_label_contains(&format!("{}  •  4 files  •  3 folders  •  walk in 1.5 s", format_size(1_650_000)));
+    h.get_by_label_contains(&format!("{0} ({0} on disk)  •  4 files  •  3 folders  •  walk in 1.5 s", format_size(1_650_000)));
 }
 
 #[test]
@@ -1897,22 +1962,22 @@ fn every_line_follows_the_pointer(h: &mut Harness<'_, App>, table: &'static str,
 fn a_column_line_goes_where_it_is_dragged() {
     let fx = fixture();
     let mut h = start(&fx.root);
-    // Name, % of parent, Size, Files, Folders: Name has what the others leave.
+    // Name, % of parent, Size, On disk, Files, Folders: Name has what the others leave.
     let at_first = columns::shown(&h.ctx, "tree");
-    assert_close(&at_first.widths[1..], &[120.0, 85.0, 80.0, 70.0], "default widths");
+    assert_close(&at_first.widths[1..], &[120.0, 85.0, 85.0, 80.0, 70.0], "default widths");
     every_line_follows_the_pointer(&mut h, "tree", "Name");
     every_line_follows_the_pointer(&mut h, "exts", "Extension");
 
-    // Further than the next column can give: Size (85) stops at its narrowest (60), then Files
-    // (80, narrowest 50) gives the rest.
+    // Further than the next column can give: Size (85) stops at its narrowest (60), then On disk
+    // (85, narrowest 60) gives the rest.
     let to = hold_column_line(&mut h, "tree", "Name", 1, 40.0);
     let pushed = columns::shown(&h.ctx, "tree");
-    assert_close(&pushed.widths[1..], &[160.0, 60.0, 65.0, 70.0], "pushed");
+    assert_close(&pushed.widths[1..], &[160.0, 60.0, 70.0, 80.0, 70.0], "pushed");
     assert_close(&[pushed.lines[1], pushed.lines[2], pushed.lines[3]], &[at_first.lines[1] + 40.0, at_first.lines[2] + 15.0, at_first.lines[3]], "pushed lines");
     // Much further than there is: the line stops when everything ahead is at its narrowest.
     h.hover_at(to + egui::vec2(400.0, 0.0));
     h.run_steps(3);
-    assert_close(&columns::shown(&h.ctx, "tree").widths[1..], &[195.0, 60.0, 50.0, 50.0], "stopped");
+    assert_close(&columns::shown(&h.ctx, "tree").widths[1..], &[220.0, 60.0, 60.0, 50.0, 50.0], "stopped");
     // Going back in the same drag gives the pushed columns their widths back.
     h.hover_at(to + egui::vec2(-30.0, 0.0));
     h.run_steps(3);
@@ -1927,12 +1992,12 @@ fn a_column_line_goes_where_it_is_dragged() {
     h.hover_at(to + egui::vec2(-140.0, 0.0));
     h.run_steps(3);
     let left = columns::shown(&h.ctx, "tree");
-    assert_close(&left.widths, &[at_first.widths[0] - 40.0, 60.0, 185.0, 80.0, 70.0], "to the left");
+    assert_close(&left.widths, &[at_first.widths[0] - 40.0, 60.0, 185.0, 85.0, 80.0, 70.0], "to the left");
     h.drop_at(to + egui::vec2(-140.0, 0.0));
     h.run_steps(3);
     assert_close(&columns::shown(&h.ctx, "tree").widths, &left.widths, "kept after letting go");
     // The File types panel may not cover what the columns were given.
-    assert_eq!(view(h.state()).tree_min_width, 140.0 + 60.0 + 185.0 + 80.0 + 70.0 + 48.0);
+    assert_eq!(view(h.state()).tree_min_width, 140.0 + 60.0 + 185.0 + 85.0 + 80.0 + 70.0 + 48.0);
 
     // Double-clicking a line puts the defaults back.
     let y = h.get_by_label("Name").rect().center().y;
@@ -1956,7 +2021,7 @@ fn columns_give_way_when_the_window_gets_too_narrow_for_them() {
     // Where the table's last column ends, and where the File types panel begins.
     let table_end = |h: &Harness<'_, App>| {
         let shown = columns::shown(&h.ctx, "tree");
-        shown.lines[3] + shown.widths[4]
+        shown.lines[4] + shown.widths[5]
     };
     let panel_start = |h: &Harness<'_, App>| h.get_by_label("File types").rect().left();
     assert!(table_end(&h) < panel_start(&h));

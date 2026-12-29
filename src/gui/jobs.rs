@@ -13,7 +13,7 @@ use super::task::Task;
 use crate::export;
 use crate::model::NodeId;
 use crate::platform::{self, TRASH};
-use crate::util::{format_count, format_size};
+use crate::util::{format_count, format_sizes};
 
 /// A delete or an export that runs in the background.
 pub(super) struct Job {
@@ -162,10 +162,10 @@ impl App {
                     "Folder with {} files and {} folders, {} in total.",
                     format_count(node.files),
                     format_count(node.dirs),
-                    format_size(node.size)
+                    format_sizes(node.sizes())
                 ));
             } else {
-                ui.label(format!("File, {}.", format_size(node.size)));
+                ui.label(format!("File, {}.", format_sizes(node.sizes())));
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {

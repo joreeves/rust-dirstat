@@ -24,7 +24,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
             actions.push(Action::HighlightExt(None));
         }
     });
-    let total = tree.node(tree.root()).size;
+    let total = tree.node(tree.root()).weight;
     let rows: Vec<(u32, &ExtStat)> = tree.exts_by_size().filter(|(_, e)| e.files > 0).collect();
     let row_height = row_height(ui);
     // Extension takes the leftover width; the number columns keep their widths and clip. Nothing
@@ -42,7 +42,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
             h.col(|ui| {
                 ui.strong("Extension");
             });
-            h.col(|ui| right(ui, RichText::new("Size").strong()));
+            h.col(|ui| right(ui, RichText::new(tree.measure().label()).strong()));
             h.col(|ui| right(ui, RichText::new("%").strong()));
             h.col(|ui| right(ui, RichText::new("Files").strong()));
         })
@@ -58,8 +58,8 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
                     ui.painter().rect_filled(r, 3.0, Color32::from_rgb(cr, cg, cb));
                     ui.label(e.display_name());
                 });
-                row.col(|ui| right(ui, format_size(e.bytes)));
-                row.col(|ui| right(ui, format!("{:.1}", percent(e.bytes, total))));
+                row.col(|ui| right(ui, format_size(e.weight_in(tree))));
+                row.col(|ui| right(ui, format!("{:.1}", percent(e.weight_in(tree), total))));
                 row.col(|ui| right(ui, format_count(e.files)));
                 columns.note_pointer(&row);
                 if row.response().clicked() {

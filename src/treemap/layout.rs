@@ -154,7 +154,7 @@ impl Outline {
         let add = |o: &mut Outline, id: NodeId| -> (&[NodeId], u32) {
             let n = tree.node(id);
             o.nodes.push(id);
-            o.sizes.push(n.size as f64);
+            o.sizes.push(n.weight as f64);
             o.first_child.push(0);
             o.child_count.push(0);
             o.colors.push(if n.is_dir() {
@@ -165,7 +165,7 @@ impl Outline {
                 NO_EXT
             });
             // An empty folder is drawn like a file: it has no items to give tiles to.
-            let children: &[NodeId] = if n.is_dir() && n.size > 0 { n.children } else { &[] };
+            let children: &[NodeId] = if n.is_dir() && n.weight > 0 { n.children } else { &[] };
             (children, if n.is_dir() { UNSETTLED } else { n.ext })
         };
         let (kids, up) = add(&mut o, tree.root());
@@ -176,7 +176,7 @@ impl Outline {
             let first = o.nodes.len();
             let kids = children[i];
             for &child in kids {
-                if tree.node(child).size > 0 {
+                if tree.node(child).weight > 0 {
                     let (kids, up) = add(&mut o, child);
                     children.push(kids);
                     passed_up.push(up);

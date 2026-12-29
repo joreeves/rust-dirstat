@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use crate::model::Sizes;
+
 /// Formats a byte count with binary units, e.g. `1.50 GiB`.
 pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -16,6 +18,11 @@ pub fn format_size(bytes: u64) -> String {
     }
     let decimals = if value >= 100.0 { 0 } else if value >= 10.0 { 1 } else { 2 };
     format!("{value:.decimals$} {}", UNITS[unit])
+}
+
+/// Both sizes of something, e.g. `1.50 GiB (1.52 GiB on disk)`.
+pub fn format_sizes(sizes: Sizes) -> String {
+    format!("{} ({} on disk)", format_size(sizes.size), format_size(sizes.on_disk))
 }
 
 /// "C:\ + D:\" style name for one or more locations.
@@ -53,6 +60,11 @@ mod tests {
         assert_eq!(format_size(1536), "1.50 KiB");
         assert_eq!(format_size(15 * 1024 * 1024), "15.0 MiB");
         assert_eq!(format_size(500 * 1024 * 1024 * 1024), "500 GiB");
+    }
+
+    #[test]
+    fn both_sizes() {
+        assert_eq!(format_sizes(Sizes { size: 1500, on_disk: 4096 }), "1.46 KiB (4.00 KiB on disk)");
     }
 
     #[test]

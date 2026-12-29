@@ -1,18 +1,26 @@
 //! Windows: what the rest of the program needs from the Win32 API.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::mem::offset_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError, HANDLE,
+};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
-    GetLogicalDrives, GetVolumeInformationW,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO,
+    FileFullDirectoryInfo, FileStandardInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
 };
 use windows_sys::Win32::System::Console::{
     FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
@@ -24,6 +32,9 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::DriveInfo;
+use crate::model::Sizes;
+use crate::scan::folder::{Item, Kind};
+use crate::scan::mft::le::{slice_at, u32_at, u64_at};
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
@@ -56,8 +67,6 @@ pub fn filesystem_name(root: &Path) -> Option<String> {
 }
 
 pub fn file_id(path: &Path) -> Option<(u32, u64)> {
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let file = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(0x7)
@@ -71,6 +80,132 @@ pub fn file_id(path: &Path) -> Option<(u32, u64)> {
     (ok != 0).then(|| {
         (info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
     })
+}
+
+/// How much of a folder's listing is asked for at a time, in units of 8 bytes: 64 KB, the most that
+/// a server sends in one go.
+const LISTING_BUFFER: usize = 8 * 1024;
+
+thread_local! {
+    /// Room for a part of a folder's listing, kept from one folder to the next.
+    static LISTING: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
+}
+
+/// Calls `each` with everything in the folder at `path`, and returns whether that is all there is.
+/// `None` if the folder can't be read in this way, before `each` was called.
+///
+/// The standard library does nearly the same, but leaves out how much of the disk a file takes up.
+/// The system has that in the listing too, so it costs no time.
+pub fn read_folder(path: &Path, on_network: bool, each: &mut dyn FnMut(Item)) -> Option<bool> {
+    let folder = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut buffer = LISTING.take();
+    buffer.resize(LISTING_BUFFER, 0);
+    let mut first = true;
+    let read = loop {
+        // SAFETY: the handle is open and the buffer is writable during the call. Its size is
+        // right, and it is aligned to 8 bytes as the system wants it.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                folder.as_raw_handle() as HANDLE,
+                FileFullDirectoryInfo,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer[..]) as u32,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: always safe.
+            break match unsafe { GetLastError() } {
+                ERROR_NO_MORE_FILES => Some(true),
+                // That's what the top folder of an empty drive says, which has no "." in it.
+                ERROR_FILE_NOT_FOUND if first => Some(true),
+                // The file system doesn't have this kind of listing.
+                ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER | ERROR_INVALID_LEVEL if first => None,
+                _ => Some(false),
+            };
+        }
+        first = false;
+        // SAFETY: the same memory as plain bytes, for which any value is valid.
+        let listing = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size_of_val(&buffer[..])) };
+        each_listed(listing, |name, attributes, reparse_tag, sizes| {
+            if name == [u16::from(b'.')] || name == [u16::from(b'.'); 2] {
+                return;
+            }
+            let name = OsString::from_wide(name);
+            let has = |flags: u32| attributes & flags != 0;
+            let kind = if has(FILE_ATTRIBUTE_REPARSE_POINT) && reparse_tag & NAME_SURROGATE != 0 {
+                Kind::Link
+            } else if has(FILE_ATTRIBUTE_DIRECTORY) {
+                Kind::Folder
+            } else if sizes.on_disk == 0 && sizes.size > 0 && !has(MAY_TAKE_NOTHING) {
+                // The listing doesn't know. On a local disk that is a file compressed with
+                // `compact /exe`, which does say so itself.
+                let asked = if on_network { None } else { size_on_disk(&path.join(&name)) };
+                Kind::File(Sizes { on_disk: asked.unwrap_or(sizes.size), ..sizes })
+            } else {
+                Kind::File(sizes)
+            };
+            each(Item { name, kind });
+        });
+    };
+    LISTING.set(buffer);
+    read
+}
+
+/// The bit of a reparse tag that says the file or folder stands for another one.
+const NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// Files with one of these can take up nothing at all: those that are kept online and those that
+/// are all holes.
+const MAY_TAKE_NOTHING: u32 =
+    FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+/// Calls `each` with the name, attributes, reparse tag and sizes in every [`FILE_FULL_DIR_INFO`] in
+/// `listing`.
+fn each_listed(listing: &[u8], mut each: impl FnMut(&[u16], u32, u32, Sizes)) {
+    let mut name = Vec::new();
+    let mut at = 0;
+    let mut entry = || {
+        let u32_of = |field: usize| u32_at(listing, at + field);
+        let u64_of = |field: usize| u64_at(listing, at + field);
+        let units = slice_at(listing, at + offset_of!(FILE_FULL_DIR_INFO, FileName), u32_of(offset_of!(FILE_FULL_DIR_INFO, FileNameLength))? as usize)?;
+        name.clear();
+        name.extend(units.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
+        let sizes = Sizes {
+            size: u64_of(offset_of!(FILE_FULL_DIR_INFO, EndOfFile))?,
+            on_disk: u64_of(offset_of!(FILE_FULL_DIR_INFO, AllocationSize))?,
+        };
+        // (For a reparse point, its tag is where the size of the extended attributes would be.)
+        each(&name, u32_of(offset_of!(FILE_FULL_DIR_INFO, FileAttributes))?, u32_of(offset_of!(FILE_FULL_DIR_INFO, EaSize))?, sizes);
+        let next = u32_of(offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset))? as usize;
+        at += next;
+        (next > 0).then_some(())
+    };
+    while entry().is_some() {}
+}
+
+/// How much of the disk the file at `path` says it takes up.
+pub fn size_on_disk(path: &Path) -> Option<u64> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // SAFETY: zeroed is a valid bit pattern for this plain-data struct.
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open during the call; `info` is a valid out pointer of that size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some(info.AllocationSize as u64)
 }
 
 pub fn is_elevated() -> bool {

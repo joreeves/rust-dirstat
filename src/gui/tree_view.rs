@@ -6,7 +6,7 @@ use egui_extras::TableBuilder;
 use super::actions::{Action, can_delete, context_menu};
 use super::columns::Columns;
 use super::{View, WARNING_COLOR};
-use crate::model::{Node, NodeId, Tree};
+use crate::model::{Measure, Node, NodeId, Tree};
 use crate::util::{format_count, format_size};
 
 /// Bar colors per nesting level, like WinDirStat's subtree percentage column.
@@ -23,12 +23,15 @@ const LEVEL_COLORS: [Color32; 6] = [
 pub(super) const NAME_MIN_WIDTH: f32 = 140.0;
 /// Room for column spacing, the scroll bar and panel margins.
 pub(super) const CHROME_WIDTH: f32 = 48.0;
-/// The default and the narrowest width of the columns after Name: % of parent, Size, Files and
-/// Folders.
-const COLUMNS: [(f32, f32); 4] = [(120.0, 60.0), (85.0, 60.0), (80.0, 50.0), (70.0, 50.0)];
+/// The default and the narrowest width of the columns after Name: % of parent, Size, On disk, Files
+/// and Folders.
+pub(super) const COLUMNS: [(f32, f32); 5] = [(120.0, 60.0), (85.0, 60.0), (85.0, 60.0), (80.0, 50.0), (70.0, 50.0)];
+/// Which of these is On disk. Until version 0.9.0 it wasn't there.
+pub(super) const ON_DISK_COLUMN: usize = 2;
 /// Width the tree table needs with its default column sizes (keeps the File types panel from
 /// covering it).
-pub const MIN_WIDTH: f32 = NAME_MIN_WIDTH + COLUMNS[0].0 + COLUMNS[1].0 + COLUMNS[2].0 + COLUMNS[3].0 + CHROME_WIDTH;
+pub const MIN_WIDTH: f32 =
+    NAME_MIN_WIDTH + COLUMNS[0].0 + COLUMNS[1].0 + COLUMNS[2].0 + COLUMNS[3].0 + COLUMNS[4].0 + CHROME_WIDTH;
 
 pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<Action>) {
     if view.rows_dirty {
@@ -39,6 +42,8 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
     // Name takes whatever width is left. The other columns keep the widths the user gave them
     // and clip, so they never grow on their own and the table always fits its panel.
     let columns = Columns::new(ui, "tree", NAME_MIN_WIDTH, &COLUMNS);
+    // The size that the tree doesn't go by is less prominent.
+    let sized = |measure: Measure, text: RichText| if measure == tree.measure() { text } else { text.weak() };
     node_table(ui, "tree", &columns, view)
         .header(22.0, |mut header| {
             header.col(|ui| {
@@ -47,7 +52,10 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
             header.col(|ui| {
                 ui.strong("% of parent");
             });
-            header.col(|ui| right(ui, RichText::new("Size").strong()));
+            for measure in Measure::ALL {
+                let heading = RichText::new(measure.label());
+                header.col(|ui| right(ui, if measure == tree.measure() { heading.strong() } else { heading.weak() }));
+            }
             header.col(|ui| right(ui, RichText::new("Files").strong()));
             header.col(|ui| right(ui, RichText::new("Folders").strong()));
         })
@@ -84,7 +92,9 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                     }
                 });
                 row.col(|ui| percent_bar(ui, tree, id, depth));
-                row.col(|ui| right(ui, format_size(n.size)));
+                for measure in Measure::ALL {
+                    row.col(|ui| right(ui, sized(measure, RichText::new(format_size(n.sizes().by(measure))))));
+                }
                 row.col(|ui| {
                     if n.is_dir() {
                         right(ui, format_count(n.files));
@@ -172,8 +182,8 @@ pub(super) fn right(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) {
 
 fn percent_bar(ui: &mut egui::Ui, tree: &Tree, id: NodeId, depth: u16) {
     let n = tree.node(id);
-    let parent_size = n.parent.map_or(n.size, |p| tree.node(p).size);
-    let frac = if parent_size == 0 { 0.0 } else { n.size as f32 / parent_size as f32 };
+    let whole = n.parent.map_or(n.weight, |p| tree.node(p).weight);
+    let frac = if whole == 0 { 0.0 } else { n.weight as f32 / whole as f32 };
     let height = (ui.available_height() - 6.0).max(8.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
     let painter = ui.painter();

@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
 use dirstat::cli::{DiffReportOptions, ReportOptions, print_diff_report, print_report};
+use dirstat::model::Measure;
 use dirstat::scan::{self, Cancelled, Method, Progress};
 use dirstat::update::Installed;
 use dirstat::util::{format_count, format_size};
@@ -64,6 +65,9 @@ struct ScanArgs {
     /// core for a network drive].
     #[arg(long, value_name = "N", value_parser = thread_count())]
     threads: Option<usize>,
+    /// Which size to go by: how much is in the files, or how much of the disk they take up.
+    #[arg(long, value_enum, default_value_t = Measure::Size)]
+    by: Measure,
     /// Entries listed per folder.
     #[arg(long, default_value_t = 20)]
     top: usize,
@@ -307,7 +311,8 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
         )
     };
     let work = || scan::with_threads(args.threads, || scan::scan_many(&args.paths, args.method, &progress));
-    let tree = with_progress(args.quiet, status, work)?;
+    let mut tree = with_progress(args.quiet, status, work)?;
+    tree.set_measure(args.by);
 
     let mut out = std::io::stdout().lock();
     let opts = ReportOptions { top: args.top, depth: args.depth, extensions: args.extensions, files: args.files };

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::model::{Entry, NodeId, ScanInfo, Tree, flags};
+use crate::model::{Entry, NodeId, ScanInfo, Sizes, Tree, flags};
 use crate::util::paths_label;
 
 /// What a running scan reports, in order.
@@ -144,9 +144,11 @@ impl Assembly {
                     node
                 } else if self.multi {
                     let name = path.display().to_string();
-                    tree.add_listing(tree.root(), false, [Entry { name, size: 0, flags: flags::DIR }])
+                    tree.add_listing(tree.root(), false, [Entry { name, sizes: Sizes::default(), flags: flags::DIR }])
                 } else {
+                    let measure = tree.measure();
                     *tree = Tree::new(&path);
+                    tree.set_measure(measure);
                     tree.root()
                 };
                 self.set_folder(key, node);
@@ -236,11 +238,11 @@ mod tests {
     use super::*;
 
     fn file(name: &str, size: u64) -> Entry {
-        Entry { name: name.into(), size, flags: 0 }
+        Entry { name: name.into(), sizes: size.into(), flags: 0 }
     }
 
     fn dir(name: &str) -> Entry {
-        Entry { name: name.into(), size: 0, flags: flags::DIR }
+        Entry { name: name.into(), sizes: 0.into(), flags: flags::DIR }
     }
 
     fn listing(dir: u32, first_subdir: u32, entries: Vec<Entry>) -> Event {
@@ -264,9 +266,9 @@ mod tests {
         let nodes = tree.preorder(tree.root(), None).map(|(id, depth)| {
             let n = tree.node(id);
             let ext = tree.ext(n.ext).map(|e| &*e.name);
-            format!("{depth} {} {} {} {} {:#x} {ext:?}", n.name(), n.size, n.files, n.dirs, n.flags)
+            format!("{depth} {} {:?} {} {} {:#x} {ext:?}", n.name(), n.sizes(), n.files, n.dirs, n.flags)
         });
-        let exts = tree.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| format!("ext {} {} {}", e.name, e.bytes, e.files));
+        let exts = tree.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| format!("ext {} {:?} {}", e.name, e.sizes, e.files));
         nodes.chain(exts).collect()
     }
 
@@ -299,7 +301,7 @@ mod tests {
         assert_eq!(tree.info.method, "walk");
         assert_eq!(tree.info.unreadable, 1);
         assert_eq!(tree.info.note.as_deref(), Some("MFT unavailable: not elevated"));
-        let exts: Vec<_> = tree.exts_by_size().map(|(_, e)| (&*e.name, e.bytes, e.files)).collect();
+        let exts: Vec<_> = tree.exts_by_size().map(|(_, e)| (&*e.name, e.sizes.size, e.files)).collect();
         assert_eq!(exts, [("bin", 50, 1), ("txt", 30, 2)]);
     }
 

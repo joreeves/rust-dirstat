@@ -7,7 +7,7 @@ use std::path::MAIN_SEPARATOR;
 
 use crate::diff::{Diff, Side, Status, format_delta};
 use crate::model::{NodeId, Tree};
-use crate::util::{format_count, format_size, percent};
+use crate::util::{format_count, format_size, format_sizes, percent};
 
 #[derive(Clone, Debug)]
 pub struct ReportOptions {
@@ -21,15 +21,17 @@ pub struct ReportOptions {
     pub files: usize,
 }
 
+/// Prints a report on `tree`, which goes by its [`Tree::measure`].
 pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> io::Result<()> {
     let root = tree.node(tree.root());
     let info = &tree.info;
     let title = tree.path_or_name(tree.root());
+    let size = tree.measure().label();
     writeln!(
         out,
         "{}  {} in {} files, {} folders",
         title,
-        format_size(root.size),
+        format_sizes(root.sizes()),
         format_count(root.files),
         format_count(root.dirs)
     )?;
@@ -44,19 +46,19 @@ pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> 
 
     if opts.depth > 0 && opts.top > 0 {
         writeln!(out, "\nLargest entries:")?;
-        writeln!(out, "{:>11} {:>7} {:>11}  Name", "Size", "%", "Files")?;
+        writeln!(out, "{size:>11} {:>7} {:>11}  Name", "%", "Files")?;
         print_children(tree, tree.root(), 0, opts, out)?;
     }
 
     if opts.extensions > 0 {
         writeln!(out, "\nFile types:")?;
-        writeln!(out, "{:>11} {:>7} {:>11}  Extension", "Size", "%", "Files")?;
+        writeln!(out, "{size:>11} {:>7} {:>11}  Extension", "%", "Files")?;
         for (_, e) in tree.exts_by_size().filter(|(_, e)| e.files > 0).take(opts.extensions) {
             writeln!(
                 out,
                 "{:>11} {:>6.1}% {:>11}  {}",
-                format_size(e.bytes),
-                percent(e.bytes, root.size),
+                format_size(e.weight_in(tree)),
+                percent(e.weight_in(tree), root.weight),
                 format_count(e.files),
                 e.display_name()
             )?;
@@ -67,7 +69,7 @@ pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> 
         writeln!(out, "\nLargest files:")?;
         for id in largest_files(tree, opts.files) {
             let n = tree.node(id);
-            writeln!(out, "{:>11}  {}", format_size(n.size), tree.path_or_name(id))?;
+            writeln!(out, "{:>11}  {}", format_size(n.weight), tree.path_or_name(id))?;
         }
     }
     Ok(())
@@ -83,8 +85,8 @@ fn print_children(tree: &Tree, dir: NodeId, level: usize, opts: &ReportOptions, 
         writeln!(
             out,
             "{:>11} {:>6.1}% {:>11}  {}{}",
-            format_size(n.size),
-            percent(n.size, parent.size),
+            format_size(n.weight),
+            percent(n.weight, parent.weight),
             files,
             "  ".repeat(level),
             name
@@ -94,12 +96,12 @@ fn print_children(tree: &Tree, dir: NodeId, level: usize, opts: &ReportOptions, 
         }
     }
     if children.len() > opts.top {
-        let rest: u64 = children[opts.top..].iter().map(|&c| tree.node(c).size).sum();
+        let rest: u64 = children[opts.top..].iter().map(|&c| tree.node(c).weight).sum();
         writeln!(
             out,
             "{:>11} {:>6.1}% {:>11}  {}… {} more",
             format_size(rest),
-            percent(rest, parent.size),
+            percent(rest, parent.weight),
             "",
             "  ".repeat(level),
             format_count((children.len() - opts.top) as u64)
@@ -120,7 +122,7 @@ fn largest(tree: &Tree, n: usize, wanted: impl Fn(NodeId) -> bool) -> Vec<NodeId
     // The smallest of the `n` largest so far is on top, ready to make room for a larger one.
     let mut heap = BinaryHeap::with_capacity(n + 1);
     for (position, (id, _)) in tree.preorder(tree.root(), None).enumerate().filter(|&(_, (id, _))| wanted(id)) {
-        heap.push(Reverse((tree.node(id).size, Reverse(position), id)));
+        heap.push(Reverse((tree.node(id).weight, Reverse(position), id)));
         if heap.len() > n {
             heap.pop();
         }
@@ -254,7 +256,7 @@ mod tests {
     #[test]
     fn equal_sized_files_are_listed_in_tree_order() {
         use crate::model::Entry;
-        let entry = |n: &str, size: u64, flags: u8| Entry { name: n.into(), size, flags };
+        let entry = |n: &str, size: u64, flags: u8| Entry { name: n.into(), sizes: size.into(), flags };
         // The same two folders, found in either order, as a parallel scan may find them.
         let build = |first: &str, second: &str| {
             let mut t = Tree::new("root");

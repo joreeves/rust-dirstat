@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Button};
 
 use crate::diff::Side;
-use crate::model::{NodeId, Tree};
+use crate::model::{Measure, NodeId, Tree};
 use crate::platform::{FILE_MANAGER, TRASH};
 use crate::scan::Method;
 
@@ -25,6 +25,8 @@ pub enum Action {
     ChooseFolder,
     CancelScan,
     SetMethod(Method),
+    /// Go by the other size of the files.
+    MeasureBy(Measure),
     OpenSettings,
     Elevate,
     /// Download and install the newer release, then reopen.
@@ -82,7 +84,7 @@ pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, 
     ui.separator();
     item(ui, true, "Select in tree", Action::Select { id, reveal: true });
     if node.is_dir() {
-        item(ui, node.size > 0, "Zoom treemap here", Action::Zoom(id));
+        item(ui, node.weight > 0, "Zoom treemap here", Action::Zoom(id));
         item(ui, has_path && !scanning, "Rescan this folder", Action::Rescan(id));
     }
     ui.separator();

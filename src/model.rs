@@ -9,8 +9,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::{Add, AddAssign, Sub};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use rayon::prelude::*;
 
 /// Index of a node in a [`Tree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -44,6 +47,76 @@ pub mod flags {
     pub const PENDING: u8 = 32;
 }
 
+/// Which of its two sizes an item counts with: it decides the order of the tree, the shares of the
+/// items and the areas in the treemap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
+pub enum Measure {
+    /// How much is in a file.
+    #[default]
+    Size,
+    /// How much of the disk a file takes up.
+    Disk,
+}
+
+impl Measure {
+    pub const ALL: [Measure; 2] = [Measure::Size, Measure::Disk];
+
+    /// What to call it, in the heading of a column.
+    pub fn label(self) -> &'static str {
+        match self {
+            Measure::Size => "Size",
+            Measure::Disk => "On disk",
+        }
+    }
+}
+
+/// The two sizes of an item, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sizes {
+    /// How much is in it.
+    pub size: u64,
+    /// How much of the disk it takes up: usually a little more, because a disk is handed out in
+    /// clusters. But less for a file that is compressed, sparse, or kept online.
+    pub on_disk: u64,
+}
+
+impl Sizes {
+    #[inline]
+    pub fn by(self, measure: Measure) -> u64 {
+        match measure {
+            Measure::Size => self.size,
+            Measure::Disk => self.on_disk,
+        }
+    }
+}
+
+/// The sizes of something that takes up exactly as much as is in it.
+impl From<u64> for Sizes {
+    fn from(size: u64) -> Self {
+        Self { size, on_disk: size }
+    }
+}
+
+impl Add for Sizes {
+    type Output = Self;
+    fn add(self, other: Self) -> Self {
+        Self { size: self.size + other.size, on_disk: self.on_disk + other.on_disk }
+    }
+}
+
+impl AddAssign for Sizes {
+    fn add_assign(&mut self, other: Self) {
+        *self = *self + other;
+    }
+}
+
+impl Sub for Sizes {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        Self { size: self.size - other.size, on_disk: self.on_disk - other.on_disk }
+    }
+}
+
 /// One item of a [`Tree`], as [`Tree::node`] shows it.
 #[derive(Clone, Copy)]
 pub struct Node<'a> {
@@ -52,10 +125,14 @@ pub struct Node<'a> {
     name_at: u32,
     name_len: u16,
     pub parent: Option<NodeId>,
-    /// Children, sorted largest first after [`Tree::finalize`].
+    /// Children, sorted by [`Self::weight`] (largest first) after [`Tree::finalize`].
     pub children: &'a [NodeId],
     /// Logical size in bytes (for directories: the sum over the subtree).
     pub size: u64,
+    /// Bytes taken up on the disk (for directories: the sum over the subtree).
+    pub on_disk: u64,
+    /// The one of these two sizes that counts, going by [`Tree::measure`].
+    pub weight: u64,
     /// Number of files in the subtree (1 for a file, 0 for a link).
     pub files: u64,
     /// Number of directories in the subtree, excluding this node.
@@ -68,6 +145,9 @@ pub struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
+    pub fn sizes(&self) -> Sizes {
+        Sizes { size: self.size, on_disk: self.on_disk }
+    }
     pub fn name(&self) -> &'a str {
         name_in(self.names, self.name_at, self.name_len)
     }
@@ -103,7 +183,7 @@ impl<'a> Node<'a> {
 /// only folders have is in a [`Folder`], and the names are all in one string.
 #[derive(Clone, Debug)]
 struct Record {
-    size: u64,
+    sizes: Sizes,
     /// [`NO_PARENT`] for the root.
     parent: NodeId,
     /// For a folder, the number of its [`Folder`]. For anything else, its file type.
@@ -117,7 +197,7 @@ struct Record {
 const NO_PARENT: NodeId = NodeId(u32::MAX);
 
 // A field that doesn't fit in here costs 8 bytes for each of possibly millions of items.
-const _: () = assert!(size_of::<Record>() == 24);
+const _: () = assert!(size_of::<Record>() == 32);
 
 impl Record {
     #[inline]
@@ -151,11 +231,16 @@ fn name_in(names: &str, at: u32, len: u16) -> &str {
 pub struct ExtStat {
     /// Lowercase extension without the dot; empty for files without an extension.
     pub name: Box<str>,
-    pub bytes: u64,
+    pub sizes: Sizes,
     pub files: u64,
 }
 
 impl ExtStat {
+    /// The bytes of this type in `tree`, going by its [`Tree::measure`].
+    pub fn weight_in(&self, tree: &Tree) -> u64 {
+        self.sizes.by(tree.measure)
+    }
+
     pub fn display_name(&self) -> String {
         if self.name.is_empty() { "(no extension)".to_owned() } else { format!(".{}", self.name) }
     }
@@ -179,8 +264,8 @@ pub struct ScanInfo {
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub name: String,
-    /// Logical size in bytes. Not used for folders, whose size is the sum of what they hold.
-    pub size: u64,
+    /// Not used for folders, whose sizes are the sums of what they hold.
+    pub sizes: Sizes,
     pub flags: u8,
 }
 
@@ -188,22 +273,42 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct Emptied {
     folder: Folder,
-    size: u64,
+    sizes: Sizes,
     flags: u8,
 }
 
 impl Emptied {
     fn totals(&self) -> Totals {
-        Totals { size: self.size, files: self.folder.files, dirs: self.folder.dirs }
+        Totals { sizes: self.sizes, files: self.folder.files, dirs: self.folder.dirs }
     }
 }
 
 /// What something adds to the folders above it.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Totals {
-    size: u64,
+    sizes: Sizes,
     files: u32,
     dirs: u32,
+}
+
+/// How the children of a folder are ordered: larger first, then by name.
+struct Order<'a> {
+    nodes: &'a [Record],
+    names: &'a str,
+    measure: Measure,
+}
+
+impl Order<'_> {
+    fn of(&self, a: NodeId, b: NodeId) -> std::cmp::Ordering {
+        let (a, b) = (&self.nodes[a.index()], &self.nodes[b.index()]);
+        let weight = |r: &Record| r.sizes.by(self.measure);
+        let name = |r: &Record| name_in(self.names, r.name_at, r.name_len);
+        weight(b).cmp(&weight(a)).then_with(|| name(a).cmp(name(b)))
+    }
+
+    fn sort(&self, children: &mut [NodeId]) {
+        children.sort_unstable_by(|&a, &b| self.of(a, b));
+    }
 }
 
 /// What is waiting for [`Tree::settle`].
@@ -268,7 +373,8 @@ impl Pending {
     }
 }
 
-/// An owned tree, a convenient way to write one out by hand (see [`Tree::from_scan`]).
+/// An owned tree, a convenient way to write one out by hand (see [`Tree::from_scan`]). Every file
+/// in it takes up exactly its size.
 #[derive(Debug, Default, Clone)]
 pub struct ScanNode {
     pub name: String,
@@ -292,6 +398,7 @@ pub struct Tree {
     /// `exts`, its place in that order. [`Tree::sort_exts`] brings both up to date.
     ext_order: Vec<u32>,
     ext_rank: Vec<u32>,
+    measure: Measure,
     pending: Pending,
     pub info: ScanInfo,
 }
@@ -301,7 +408,7 @@ impl Tree {
     pub fn new(root_path: impl Into<PathBuf>) -> Self {
         let root_path = root_path.into();
         let name = root_path.display().to_string();
-        let root = Record { size: 0, parent: NO_PARENT, detail: 0, name_at: 0, name_len: 0, flags: flags::DIR, removed: false };
+        let root = Record { sizes: Sizes::default(), parent: NO_PARENT, detail: 0, name_at: 0, name_len: 0, flags: flags::DIR, removed: false };
         let mut tree = Self {
             nodes: vec![root],
             folders: vec![Folder::default()],
@@ -312,6 +419,7 @@ impl Tree {
             ext_map: HashMap::new(),
             ext_order: Vec::new(),
             ext_rank: Vec::new(),
+            measure: Measure::default(),
             pending: Pending::default(),
             info: ScanInfo::default(),
         };
@@ -349,6 +457,25 @@ impl Tree {
         &self.root_path
     }
 
+    /// Which size of its items the tree goes by.
+    #[inline]
+    pub fn measure(&self) -> Measure {
+        self.measure
+    }
+
+    /// Makes the tree go by the other size of its items: puts the contents of every folder, and the
+    /// file types, in the order of that one.
+    pub fn set_measure(&mut self, measure: Measure) {
+        if self.measure == measure {
+            return;
+        }
+        self.settle();
+        self.measure = measure;
+        let order = Order { nodes: &self.nodes, names: &self.names, measure };
+        self.folders.par_iter_mut().for_each(|folder| order.sort(&mut folder.children));
+        self.sort_exts();
+    }
+
     #[inline]
     pub fn node(&self, id: NodeId) -> Node<'_> {
         let r = &self.nodes[id.index()];
@@ -364,7 +491,9 @@ impl Tree {
             name_len: r.name_len,
             parent: r.parent(),
             children,
-            size: r.size,
+            size: r.sizes.size,
+            on_disk: r.sizes.on_disk,
+            weight: r.sizes.by(self.measure),
             files,
             dirs,
             ext,
@@ -392,7 +521,8 @@ impl Tree {
         self.exts.get(ext as usize)
     }
 
-    /// All file types with their numbers, the one with the most bytes first.
+    /// All file types with their numbers, the one with the most bytes (going by
+    /// [`Tree::measure`]) first.
     pub fn exts_by_size(&self) -> impl Iterator<Item = (u32, &ExtStat)> {
         self.ext_order.iter().map(|&ext| (ext, &self.exts[ext as usize]))
     }
@@ -404,16 +534,16 @@ impl Tree {
 
     /// Appends a child under `parent`, which must be a folder. Sizes of ancestors are not
     /// updated until [`Tree::finalize`] runs.
-    pub fn add_child(&mut self, parent: NodeId, name: &str, size: u64, node_flags: u8) -> NodeId {
+    pub fn add_child(&mut self, parent: NodeId, name: &str, sizes: impl Into<Sizes>, node_flags: u8) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("more than 4 billion nodes"));
-        let (size, detail) = if node_flags & flags::DIR != 0 {
+        let (sizes, detail) = if node_flags & flags::DIR != 0 {
             self.folders.push(Folder::default());
-            (0, self.folders.len() as u32 - 1)
+            (Sizes::default(), self.folders.len() as u32 - 1)
         } else {
-            (size, self.intern_ext(name))
+            (sizes.into(), self.intern_ext(name))
         };
         let (name_at, name_len) = self.store_name(name);
-        self.nodes.push(Record { size, parent, detail, name_at, name_len, flags: node_flags, removed: false });
+        self.nodes.push(Record { sizes, parent, detail, name_at, name_len, flags: node_flags, removed: false });
         self.folder_mut(parent).children.push(id);
         id
     }
@@ -439,18 +569,18 @@ impl Tree {
     /// Returns the id of the first new node; the others follow it in the order given.
     pub fn add_listing(&mut self, dir: NodeId, unreadable: bool, entries: impl IntoIterator<Item = Entry>) -> NodeId {
         let first = NodeId(u32::try_from(self.nodes.len()).expect("more than 4 billion nodes"));
-        let (mut size, mut files, mut dirs) = (0u64, 0u32, 0u32);
+        let mut added = Totals::default();
         for entry in entries {
             let pending = if entry.flags & flags::DIR != 0 { flags::PENDING } else { 0 };
-            let id = self.add_child(dir, &entry.name, entry.size, entry.flags | pending);
+            let id = self.add_child(dir, &entry.name, entry.sizes, entry.flags | pending);
             let n = &self.nodes[id.index()];
-            size += n.size;
+            added.sizes += n.sizes;
             if n.is_dir() {
-                dirs += 1;
+                added.dirs += 1;
             } else if n.is_file() {
-                files += 1;
+                added.files += 1;
                 let stat = &mut self.exts[n.detail as usize];
-                stat.bytes += n.size;
+                stat.sizes += n.sizes;
                 stat.files += 1;
             }
         }
@@ -471,8 +601,8 @@ impl Tree {
         } else if self.pending.mark(dir, MARK_LISTED, arena_len) {
             self.pending.listed.push(dir);
         }
-        if (size, files, dirs) != (0, 0, 0) {
-            self.pending.grown.push(Grown { folder: dir, by: Totals { size, files, dirs } });
+        if added != Totals::default() {
+            self.pending.grown.push(Grown { folder: dir, by: added });
         }
         first
     }
@@ -488,10 +618,10 @@ impl Tree {
         while let Some(Grown { folder: id, mut by }) = pending.grown.pop() {
             while let Some(more) = pending.grown.peek().filter(|g| g.folder == id).map(|g| g.by) {
                 pending.grown.pop();
-                by = Totals { size: by.size + more.size, files: by.files + more.files, dirs: by.dirs + more.dirs };
+                by = Totals { sizes: by.sizes + more.sizes, files: by.files + more.files, dirs: by.dirs + more.dirs };
             }
             let n = &mut self.nodes[id.index()];
-            n.size += by.size;
+            n.sizes += by.sizes;
             let parent = n.parent();
             let folder = self.folder_mut(id);
             folder.files += by.files;
@@ -524,11 +654,12 @@ impl Tree {
             for &child in &children {
                 if pending.marks[child.index()] & MARK_CHANGED != 0 { moved.push(child) } else { kept.push(child) }
             }
-            self.sort_children(&mut moved);
+            self.order().sort(&mut moved);
             children.clear();
             let mut from = 0;
+            let order = self.order();
             for &child in &moved {
-                let at = from + kept[from..].partition_point(|&k| self.child_order(k, child).is_lt());
+                let at = from + kept[from..].partition_point(|&k| order.of(k, child).is_lt());
                 children.extend_from_slice(&kept[from..at]);
                 children.push(child);
                 from = at;
@@ -565,7 +696,7 @@ impl Tree {
             return idx;
         }
         let idx = self.exts.len() as u32;
-        self.exts.push(ExtStat { name: (&*ext).into(), bytes: 0, files: 0 });
+        self.exts.push(ExtStat { name: (&*ext).into(), ..Default::default() });
         self.ext_rank.push(self.ext_order.len() as u32);
         self.ext_order.push(idx);
         self.ext_map.insert(ext.into(), idx);
@@ -587,10 +718,10 @@ impl Tree {
                 continue;
             }
             let mut children = std::mem::take(&mut self.folder_mut(nid).children);
-            let (mut size, mut files, mut dirs) = (0u64, 0u32, 0u32);
+            let (mut sizes, mut files, mut dirs) = (Sizes::default(), 0u32, 0u32);
             for &c in &children {
                 let r = &self.nodes[c.index()];
-                size += r.size;
+                sizes += r.sizes;
                 if r.is_dir() {
                     let folder = &self.folders[r.detail as usize];
                     files += folder.files;
@@ -599,26 +730,20 @@ impl Tree {
                     files += u32::from(r.is_file());
                 }
             }
-            self.sort_children(&mut children);
-            self.nodes[i].size = size;
+            self.order().sort(&mut children);
+            self.nodes[i].sizes = sizes;
             *self.folder_mut(nid) = Folder { children, files, dirs };
         }
     }
 
-    /// The order of two children of one folder: larger first, then by name.
-    fn child_order(&self, a: NodeId, b: NodeId) -> std::cmp::Ordering {
-        let (a, b) = (&self.nodes[a.index()], &self.nodes[b.index()]);
-        let name = |r: &Record| name_in(&self.names, r.name_at, r.name_len);
-        b.size.cmp(&a.size).then_with(|| name(a).cmp(name(b)))
-    }
-
-    fn sort_children(&self, children: &mut [NodeId]) {
-        children.sort_unstable_by(|&a, &b| self.child_order(a, b));
+    /// The order of the children of a folder.
+    fn order(&self) -> Order<'_> {
+        Order { nodes: &self.nodes, names: &self.names, measure: self.measure }
     }
 
     fn resort_children_of(&mut self, id: NodeId) {
         let mut children = std::mem::take(&mut self.folder_mut(id).children);
-        self.sort_children(&mut children);
+        self.order().sort(&mut children);
         self.folder_mut(id).children = children;
     }
 
@@ -628,7 +753,8 @@ impl Tree {
         let mut children = std::mem::take(&mut self.folder_mut(parent).children);
         if let Some(at) = children.iter().position(|&c| c == child) {
             children.remove(at);
-            let to = children.partition_point(|&c| self.child_order(c, child).is_lt());
+            let order = self.order();
+            let to = children.partition_point(|&c| order.of(c, child).is_lt());
             children.insert(to, child);
         }
         self.folder_mut(parent).children = children;
@@ -649,33 +775,33 @@ impl Tree {
     /// types by size.
     pub fn rebuild_ext_stats(&mut self) {
         for e in &mut self.exts {
-            e.bytes = 0;
+            e.sizes = Sizes::default();
             e.files = 0;
         }
-        self.count_exts(vec![self.root], |e, size| {
-            e.bytes += size;
+        self.count_exts(vec![self.root], |e, sizes| {
+            e.sizes += sizes;
             e.files += 1;
         });
         self.sort_exts();
     }
 
-    /// Calls `count` with the file type and the size of every file in `nodes` and below them.
-    fn count_exts(&mut self, nodes: Vec<NodeId>, count: impl Fn(&mut ExtStat, u64)) {
+    /// Calls `count` with the file type and the sizes of every file in `nodes` and below them.
+    fn count_exts(&mut self, nodes: Vec<NodeId>, count: impl Fn(&mut ExtStat, Sizes)) {
         let mut stack = nodes;
         while let Some(id) = stack.pop() {
             let r = &self.nodes[id.index()];
             if r.is_dir() {
                 stack.extend_from_slice(&self.folders[r.detail as usize].children);
             } else if r.is_file() {
-                count(&mut self.exts[r.detail as usize], r.size);
+                count(&mut self.exts[r.detail as usize], r.sizes);
             }
         }
     }
 
     /// Takes the files in `nodes` and below them out of the totals of their file types.
     fn uncount_exts(&mut self, nodes: Vec<NodeId>) {
-        self.count_exts(nodes, |e, size| {
-            e.bytes -= size;
+        self.count_exts(nodes, |e, sizes| {
+            e.sizes = e.sizes - sizes;
             e.files -= 1;
         });
     }
@@ -686,7 +812,8 @@ impl Tree {
         let mut order = std::mem::take(&mut self.ext_order);
         order.sort_by(|&a, &b| {
             let (ea, eb) = (&self.exts[a as usize], &self.exts[b as usize]);
-            eb.bytes.cmp(&ea.bytes).then_with(|| eb.files.cmp(&ea.files)).then_with(|| ea.name.cmp(&eb.name))
+            let weight = |e: &ExtStat| e.sizes.by(self.measure);
+            weight(eb).cmp(&weight(ea)).then_with(|| eb.files.cmp(&ea.files)).then_with(|| ea.name.cmp(&eb.name))
         });
         for (rank, &ext) in order.iter().enumerate() {
             self.ext_rank[ext as usize] = rank as u32;
@@ -816,7 +943,7 @@ impl Tree {
         }
         let n = self.node(id);
         let Some(parent) = n.parent else { return false };
-        let totals = Totals { size: n.size, files: n.files as u32, dirs: n.dirs as u32 + u32::from(n.is_dir()) };
+        let totals = Totals { sizes: self.nodes[id.index()].sizes, files: n.files as u32, dirs: n.dirs as u32 + u32::from(n.is_dir()) };
         self.nodes[id.index()].removed = true;
         self.folder_mut(parent).children.retain(|&c| c != id);
         self.change_totals(parent, totals, Totals::default());
@@ -835,7 +962,7 @@ impl Tree {
         let children = std::mem::take(&mut self.folder_mut(id).children);
         let Folder { files, dirs, .. } = *self.folder_mut(id);
         let n = &mut self.nodes[id.index()];
-        let held = Emptied { folder: Folder { children, files, dirs }, size: n.size, flags: n.flags };
+        let held = Emptied { folder: Folder { children, files, dirs }, sizes: n.sizes, flags: n.flags };
         n.flags = (n.flags & !flags::UNREADABLE) | flags::PENDING;
         self.change_totals(id, held.totals(), Totals::default());
         self.uncount_exts(held.folder.children.clone());
@@ -850,14 +977,17 @@ impl Tree {
         self.settle();
         let totals = held.totals();
         self.nodes[id.index()].flags = held.flags;
-        let size = self.nodes[id.index()].size;
+        let sizes = self.nodes[id.index()].sizes;
+        // Their order is an old one if the measure has changed since.
+        let mut children = held.folder.children.clone();
+        self.order().sort(&mut children);
         let folder = self.folder_mut(id);
-        let now = Totals { size, files: folder.files, dirs: folder.dirs };
-        let added = std::mem::replace(&mut folder.children, held.folder.children.clone());
+        let now = Totals { sizes, files: folder.files, dirs: folder.dirs };
+        let added = std::mem::replace(&mut folder.children, children);
         self.change_totals(id, now, totals);
         self.uncount_exts(added);
-        self.count_exts(held.folder.children, |e, size| {
-            e.bytes += size;
+        self.count_exts(held.folder.children, |e, sizes| {
+            e.sizes += sizes;
             e.files += 1;
         });
         self.sort_exts();
@@ -869,7 +999,7 @@ impl Tree {
         let mut cur = id;
         loop {
             let n = &mut self.nodes[cur.index()];
-            n.size = n.size - old.size + new.size;
+            n.sizes = n.sizes - old.sizes + new.sizes;
             let parent = n.parent();
             let folder = self.folder_mut(cur);
             folder.files = folder.files - old.files + new.files;
@@ -972,13 +1102,45 @@ mod tests {
     #[test]
     fn ext_stats_sorted_and_case_insensitive() {
         let t = sample();
-        let exts: Vec<_> = t.exts_by_size().map(|(_, e)| (&*e.name, e.bytes, e.files)).collect();
+        let exts: Vec<_> = t.exts_by_size().map(|(_, e)| (&*e.name, e.sizes.size, e.files)).collect();
         assert_eq!(exts[0], ("txt", 110, 2));
         assert_eq!((exts[1].0, exts[2].0), ("bin", ""));
         let b = t.node(find(&t, "b.TXT"));
         assert_eq!(t.ext_rank(b.ext), Some(0));
         assert_eq!(t.ext(b.ext).map(|e| &*e.name), Some("txt"));
         assert_eq!((t.ext_rank(NO_EXT), t.ext(NO_EXT).is_none()), (None, true));
+    }
+
+    #[test]
+    fn a_tree_goes_by_either_size() {
+        let mut t = Tree::new("root");
+        let sizes = |size, on_disk| Sizes { size, on_disk };
+        let root = t.root();
+        let online = t.add_child(root, "online", 0, flags::DIR);
+        t.add_child(online, "film.mp4", sizes(9000, 0), 0);
+        t.add_child(online, "thumb.jpg", sizes(10, 16), 0);
+        t.add_child(root, "local.zip", sizes(5000, 8192), 0);
+        t.finalize();
+        let shown = |t: &Tree| -> Vec<(String, u64)> {
+            t.preorder(t.root(), None).skip(1).map(|(id, _)| (t.node(id).name().to_string(), t.node(id).weight)).collect()
+        };
+        let by_size = [("online", 9010), ("film.mp4", 9000), ("thumb.jpg", 10), ("local.zip", 5000)].map(|(n, s)| (n.to_string(), s));
+        assert_eq!((shown(&t), t.node(root).weight), (by_size.to_vec(), 14010));
+        assert_eq!(ext_names(&t), ["mp4", "zip", "jpg"]);
+        assert_eq!(t.node(t.dominant_leaf(root)).name(), "film.mp4");
+
+        t.set_measure(Measure::Disk);
+        let by_disk = [("local.zip", 8192), ("online", 16), ("thumb.jpg", 16), ("film.mp4", 0)].map(|(n, s)| (n.to_string(), s));
+        assert_eq!((shown(&t), t.node(root).weight), (by_disk.to_vec(), 8208));
+        assert_eq!(ext_names(&t), ["zip", "jpg", "mp4"]);
+        assert_eq!(t.node(root).sizes(), sizes(14010, 8208), "both are still there");
+
+        // What changes from here on goes by it too.
+        let new = t.add_listing(root, false, [Entry { name: "new.iso".into(), sizes: sizes(1, 100), flags: 0 }]);
+        t.settle();
+        assert_eq!(t.node(root).children[1], new);
+        t.set_measure(Measure::Size);
+        assert_eq!(shown(&t)[..4], by_size);
     }
 
     #[test]
@@ -1082,6 +1244,8 @@ mod tests {
         println!("(the largest folder has {} files)", t.node(folder).files);
         let held = time("empty the largest folder", || t.empty(folder));
         time("put its contents back", || t.put_back(folder, held));
+        time("go by the size on disk", || t.set_measure(Measure::Disk));
+        time("go by the size again", || t.set_measure(Measure::Size));
         time("remove the largest file", || t.remove(largest));
         time("remove the largest folder", || t.remove(folder));
     }
@@ -1107,7 +1271,7 @@ mod tests {
     }
 
     fn entry(name: &str, size: u64, flags: u8) -> Entry {
-        Entry { name: name.into(), size, flags }
+        Entry { name: name.into(), sizes: size.into(), flags }
     }
 
     /// Everything a tree shows: each node with its totals and file type, children in order,
@@ -1116,9 +1280,9 @@ mod tests {
         let nodes = t.preorder(t.root(), None).map(|(id, depth)| {
             let n = t.node(id);
             let ext = t.ext(n.ext).map(|e| &*e.name);
-            format!("{depth} {} {} {} {} {:#x} {ext:?}", n.name(), n.size, n.files, n.dirs, n.flags)
+            format!("{depth} {} {:?} {} {} {} {:#x} {ext:?}", n.name(), n.sizes(), n.weight, n.files, n.dirs, n.flags)
         });
-        let mut exts: Vec<String> = t.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| format!("ext {} {} {}", e.name, e.bytes, e.files)).collect();
+        let mut exts: Vec<String> = t.exts_by_size().filter(|(_, e)| e.files > 0).map(|(_, e)| format!("ext {} {:?} {}", e.name, e.sizes, e.files)).collect();
         exts.sort();
         nodes.chain(exts).collect()
     }
@@ -1144,7 +1308,7 @@ mod tests {
         assert_eq!(t.node(NodeId(first.0 + 2)).files, 0, "a link is not a file");
         // File types are counted as files arrive; putting them in order is a separate step.
         let (_, txt) = t.exts_by_size().find(|(_, e)| &*e.name == "txt").unwrap();
-        assert_eq!((txt.bytes, txt.files), (110, 2));
+        assert_eq!((txt.sizes, txt.files), (110.into(), 2));
     }
 
     #[test]
@@ -1203,7 +1367,10 @@ mod tests {
                         0..=2 => entry(&format!("dir{i}"), 0, flags::DIR),
                         3 => entry(&format!("link{i}"), 0, flags::LINK),
                         // Few distinct sizes, so equal sizes (ordered by name) are common.
-                        _ => entry(&format!("file{i}.{}", ["txt", "bin", "LOG", "jpg"][rand(4) as usize]), rand(4) * rand(1000), 0),
+                        _ => Entry {
+                            sizes: Sizes { size: rand(4) * rand(1000), on_disk: rand(4) * rand(1000) },
+                            ..entry(&format!("file{i}.{}", ["txt", "bin", "LOG", "jpg"][rand(4) as usize]), 0, 0)
+                        },
                     })
                     .collect();
                 let count = entries.len() as u32;
@@ -1224,6 +1391,9 @@ mod tests {
                 if rand(4) == 0 {
                     t.settle();
                     settles += 1;
+                    if rand(3) == 0 {
+                        t.set_measure(Measure::ALL[rand(2) as usize]);
+                    }
                     let mut expected = t.clone();
                     expected.finalize();
                     assert_eq!(outline(&t), outline(&expected), "round {round}, settle {settles}");
@@ -1250,6 +1420,9 @@ mod tests {
                     if rand(2) == 0 {
                         t.add_listing(id, false, [entry("new.jpg", rand(3000), 0), entry("new.xyz", rand(3000), 0)]);
                     }
+                    if rand(3) == 0 {
+                        t.set_measure(Measure::ALL[rand(2) as usize]);
+                    }
                     if rand(2) == 0 {
                         t.put_back(id, held);
                     }
@@ -1270,7 +1443,7 @@ mod tests {
 
     /// The name and the bytes of the file type that takes up the most space.
     fn largest_ext(t: &Tree) -> (&str, u64) {
-        t.exts_by_size().map(|(_, e)| (&*e.name, e.bytes)).next().unwrap()
+        t.exts_by_size().map(|(_, e)| (&*e.name, e.sizes.size)).next().unwrap()
     }
 
     #[test]

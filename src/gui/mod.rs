@@ -21,6 +21,7 @@ mod view;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -322,8 +323,29 @@ impl App {
         self.poll_compare();
         self.poll_jobs();
         self.poll_dialog(ctx);
+        self.apply_measure();
         if let Some((_, id)) = self.rescan_waiting.take().filter(|&(epoch, _)| epoch == self.epoch) {
             self.start_rescan(id, ctx);
+        }
+    }
+
+    /// The tree on screen doesn't go by the size that was chosen yet.
+    fn measure_changed(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.tree.measure() != self.store.settings.measure)
+    }
+
+    /// Makes the tree on screen go by the size that was chosen, as soon as nothing else reads it.
+    fn apply_measure(&mut self) {
+        if self.measure_changed()
+            && let Some(l) = &mut self.loaded
+            && let Some(tree) = Arc::get_mut(&mut l.tree)
+        {
+            tree.set_measure(self.store.settings.measure);
+            if tree.node(l.view.zoom).weight == 0 {
+                l.view.zoom = tree.root();
+            }
+            l.view.rows_dirty = true;
+            self.treemap.invalidate();
         }
     }
 
@@ -333,7 +355,7 @@ impl App {
             // About 60 fps for the spinner, the counters and the growing tree (frames aren't
             // paced by vsync).
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if !self.jobs.is_empty() || self.rescan_waiting.is_some() {
+        } else if !self.jobs.is_empty() || self.rescan_waiting.is_some() || self.measure_changed() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -376,6 +398,11 @@ impl App {
             Action::SetMethod(m) => {
                 self.method = m;
                 self.store.settings.method = m;
+                self.save_settings();
+            }
+            Action::MeasureBy(measure) => {
+                // [`Self::apply_measure`] tells the tree.
+                self.store.settings.measure = measure;
                 self.save_settings();
             }
             Action::OpenSettings => self.settings_dialog = Some(SettingsDialog::default()),

@@ -66,14 +66,23 @@ impl RecordBuilder {
 
     /// Adds an `$ATTRIBUTE_LIST` that says which record each `(type, lowest VCN)` is in.
     pub fn attribute_list(&mut self, entries: &[(u32, u64, FileRef)]) -> &mut Self {
+        self.attribute_list_with_names(&entries.iter().map(|&(type_code, vcn, record)| (type_code, "", vcn, record)).collect::<Vec<_>>())
+    }
+
+    /// The same for attributes with a name, such as streams.
+    pub fn attribute_list_with_names(&mut self, entries: &[(u32, &str, u64, FileRef)]) -> &mut Self {
         let mut list = Vec::new();
-        for (type_code, vcn, record) in entries {
-            let mut e = [0u8; 0x20];
+        for (type_code, name, vcn, record) in entries {
+            let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut e = vec![0u8; align8(0x1A + name.len())];
+            let len = e.len() as u16;
             e[0..4].copy_from_slice(&type_code.to_le_bytes());
-            e[4..6].copy_from_slice(&0x20u16.to_le_bytes());
+            e[4..6].copy_from_slice(&len.to_le_bytes());
+            e[6] = (name.len() / 2) as u8;
             e[7] = 0x1A;
             e[8..16].copy_from_slice(&vcn.to_le_bytes());
             e[16..24].copy_from_slice(&record.0.to_le_bytes());
+            e[0x1A..0x1A + name.len()].copy_from_slice(&name);
             list.extend(e);
         }
         self.resident(ATTR_ATTRIBUTE_LIST, "", &list)

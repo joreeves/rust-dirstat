@@ -6,6 +6,20 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Size on disk.** The tree has a new column, **On disk**, with how much of the disk the files take
+  up. That is less than their size if they are compressed, sparse or kept online (OneDrive).
+- **Measure by** in the toolbar: whether the order, the percentages, the file types and the treemap
+  go by the size or by the size on disk. The window remembers it.
+- `scan` has `--by size|disk` for the same. The CSV export has a new last column, `on_disk_bytes`,
+  and the JSON export has `on_disk`.
+
+### Changed
+
+- Walking folders is faster on Windows: by about 20% for `C:\Windows` and 10% for a folder of source
+  code.
+
 ## [0.8.2] - 2026-12-29
 
 ### Changed

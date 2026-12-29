@@ -5,6 +5,7 @@ use eframe::App as _;
 use eframe::egui::{Theme, ThemePreference};
 
 use super::*;
+use crate::model::{Entry, Measure, Sizes};
 use crate::scan::automatic_threads;
 use crate::settings::{Layout, Settings};
 
@@ -131,11 +132,11 @@ fn the_defaults_can_be_restored() {
     let layout = Layout { types: Some(500.0), ..h.state().store.settings.layout.clone() };
     let method = Method::Walk;
     h.state_mut().store.settings =
-        Settings { threads: Some(5), check_for_updates: false, theme: ThemePreference::Light, method, layout: layout.clone() };
+        Settings { threads: Some(5), check_for_updates: false, theme: ThemePreference::Light, method, measure: Measure::Disk, layout: layout.clone() };
     open_dialog(&mut h);
     click(&mut h, "Restore defaults");
     // What isn't in the dialog stays.
-    assert_eq!(file.saved(), Settings { method, layout, ..Settings::default() });
+    assert_eq!(file.saved(), Settings { method, measure: Measure::Disk, layout, ..Settings::default() });
     click(&mut h, "Close");
     assert!(h.state().settings_dialog.is_none());
 }
@@ -220,6 +221,37 @@ fn the_mft_is_not_the_only_method_without_the_rights_for_it() {
     for method in [Method::Auto, Method::Walk] {
         assert_eq!((usable_method(method, false), usable_method(method, true)), (method, method));
     }
+}
+
+#[test]
+fn the_size_to_go_by_is_remembered() {
+    let file = SettingsFile::new();
+    let mut h = file.open_window();
+    assert_eq!(h.state().store.settings.measure, Measure::Size);
+    let ctx = h.ctx.clone();
+    h.state_mut().apply(Action::MeasureBy(Measure::Disk), &ctx);
+    assert_eq!(file.saved().measure, Measure::Disk);
+    // A scan goes by it from the start.
+    let mut h = file.open_window();
+    let (tx, _progress) = played_scan(&mut h, "X:\\data");
+    found_root(&tx, "X:\\data");
+    let entry = |name: &str, size, on_disk| Entry { sizes: Sizes { size, on_disk }, ..file_entry(name, 0) };
+    found_listing(&tx, 0, 1, vec![entry("online.mp4", 900_000, 0), entry("local.txt", 10_000, 12_288)]);
+    wait_for_label(&mut h, "📄 local.txt");
+    let root = tree(h.state()).root();
+    assert_eq!(child_names(h.state(), root), ["local.txt", "online.mp4"]);
+}
+
+/// Up to version 0.8.2 there was no On disk column.
+#[test]
+fn columns_from_before_there_was_one_more_keep_their_widths() {
+    let file = SettingsFile::new();
+    fs::create_dir_all(file.path.parent().unwrap()).unwrap();
+    fs::write(&file.path, r#"{"columns": {"tree": [130, 90, 75, 65], "exts": [80, 50, 60]}}"#).unwrap();
+    let mut h = file.open_window();
+    played_tree(&mut h);
+    assert_close(&columns::shown(&h.ctx, "tree").widths[1..], &[130.0, 90.0, 85.0, 75.0, 65.0], "the tree");
+    assert_close(&columns::shown(&h.ctx, "exts").widths[1..], &[80.0, 50.0, 60.0], "the file types");
 }
 
 /// Drags the line at `from` by `by`.
