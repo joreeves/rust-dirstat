@@ -202,12 +202,12 @@ fn scan_attributes(
                 });
             }
             (ATTR_DATA, AttrBody::Resident { value }) => {
-                // It is in the record itself, where everything starts at a multiple of 8 bytes.
-                // That is also what Windows says it takes up.
-                let sizes = Sizes { size: value.len() as u64, on_disk: value.len().next_multiple_of(8) as u64 };
+                // It is in the record itself, so it doesn't take up any room besides. What Windows says
+                // it takes up is the next multiple of 8 bytes, or of 4 KB if it is compressed.
+                let rounded = |to: usize| value.len().next_multiple_of(to) as u64;
                 match attr.name {
-                    [] => s.data = Some(sizes),
-                    COMPRESSED_STREAM => s.compressed = Some(sizes.on_disk),
+                    [] => s.data = Some(Sizes { size: value.len() as u64, on_disk: rounded(8) }),
+                    COMPRESSED_STREAM => s.compressed = Some(rounded(4096)),
                     _ => {}
                 }
             }
@@ -374,7 +374,7 @@ mod tests {
         // A small one is in the record itself.
         let mut rb = RecordBuilder::new(1024, 33, 1);
         rb.flags(RECORD_IN_USE).resident_data("WofCompressedData", &[1; 100]).resident_data("other", &[1; 50]);
-        assert_eq!(parse_chunk(&mut rb.build(), 33, 1024).bases[0].compressed, Some(104));
+        assert_eq!(parse_chunk(&mut rb.build(), 33, 1024).bases[0].compressed, Some(4096));
 
         // Or it is in another record, which the first one says.
         let mut rb = RecordBuilder::new(1024, 33, 1);
