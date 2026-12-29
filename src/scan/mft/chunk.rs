@@ -5,9 +5,14 @@ use super::error::ParseError;
 use super::fixup::apply_fixups;
 use super::le::u32_at;
 use super::record::{
-    ATTR_DATA, ATTR_FILE_NAME, ATTR_REPARSE_POINT, AttrBody, AttrIter, FileRef, NAMESPACE_DOS,
-    REPARSE_TAG_NAME_SURROGATE, RecordHeader, parse_file_name, parse_header,
+    ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME, ATTR_REPARSE_POINT, AttrBody, AttrIter, FileRef,
+    NAMESPACE_DOS, REPARSE_TAG_NAME_SURROGATE, RecordHeader, parse_attribute_list, parse_file_name, parse_header,
 };
+
+/// [`BaseRec::missing`]: the size of the file.
+pub const SIZE: u8 = 1;
+/// [`BaseRec::missing`]: the reparse point, so whether this is a link.
+pub const REPARSE_POINT: u8 = 2;
 
 /// Facts about an in-use base record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +26,9 @@ pub struct BaseRec {
     pub data_size: Option<u64>,
     /// On-disk bytes of named `$DATA` streams found in this record (used for NTFS metafiles).
     pub stream_alloc: u64,
+    /// What is in an extension record instead, going by the `$ATTRIBUTE_LIST`: a combination of
+    /// [`SIZE`] and [`REPARSE_POINT`].
+    pub missing: u8,
 }
 
 /// Facts from an extension record, to be merged into its base record.
@@ -30,6 +38,8 @@ pub struct ExtPatch {
     pub data_size: Option<u64>,
     pub stream_alloc: u64,
     pub surrogate: bool,
+    /// What of [`BaseRec::missing`] is in this record.
+    pub brings: u8,
 }
 
 /// One hard link (`$FILE_NAME` that is not a DOS 8.3 alias): `child` is named `name` in `parent`.
@@ -81,7 +91,12 @@ pub fn parse_chunk(buf: &mut [u8], first_record: u64, record_size: usize) -> Chu
 struct Summary {
     data_size: Option<u64>,
     stream_alloc: u64,
-    surrogate: bool,
+    /// This is a link, going by its name.
+    named_surrogate: bool,
+    /// The same going by its reparse point, if that is in this record.
+    reparse_surrogate: Option<bool>,
+    /// What the `$ATTRIBUTE_LIST` says is in another record.
+    missing: u8,
 }
 
 fn parse_record(rec: &mut [u8], recno: u64, out: &mut ChunkOut) -> Result<(), ParseError> {
@@ -107,22 +122,24 @@ fn parse_record(rec: &mut [u8], recno: u64, out: &mut ChunkOut) -> Result<(), Pa
         let base = u32::try_from(header.base.record()).map_err(|_| ParseError("base record too large"))?;
         (base, Some(header.base.seq()))
     };
-    let s = scan_attributes(rec, &header, child, child_seq, out)?;
+    let s = scan_attributes(rec, &header, recno, child, child_seq, out)?;
     if header.is_base() {
         out.bases.push(BaseRec {
             record,
             seq: header.seq,
             is_dir: header.is_dir(),
-            surrogate: s.surrogate,
+            surrogate: s.named_surrogate || s.reparse_surrogate == Some(true),
             data_size: s.data_size,
             stream_alloc: s.stream_alloc,
+            missing: s.missing,
         });
     } else {
         out.patches.push(ExtPatch {
             base: header.base,
             data_size: s.data_size,
             stream_alloc: s.stream_alloc,
-            surrogate: s.surrogate,
+            surrogate: s.reparse_surrogate == Some(true),
+            brings: if s.data_size.is_some() { SIZE } else { 0 } | if s.reparse_surrogate.is_some() { REPARSE_POINT } else { 0 },
         });
     }
     Ok(())
@@ -131,6 +148,7 @@ fn parse_record(rec: &mut [u8], recno: u64, out: &mut ChunkOut) -> Result<(), Pa
 fn scan_attributes(
     rec: &[u8],
     header: &RecordHeader,
+    recno: u64,
     child: u32,
     child_seq: Option<u16>,
     out: &mut ChunkOut,
@@ -142,9 +160,7 @@ fn scan_attributes(
         match (attr.type_code, attr.body) {
             (ATTR_FILE_NAME, AttrBody::Resident { value }) => {
                 let fname = parse_file_name(value)?;
-                if fname.is_name_surrogate() {
-                    s.surrogate = true;
-                }
+                s.named_surrogate |= fname.is_name_surrogate();
                 if fname.namespace == NAMESPACE_DOS {
                     continue;
                 }
@@ -177,14 +193,39 @@ fn scan_attributes(
                     s.stream_alloc += nr.on_disk();
                 }
             }
-            (ATTR_REPARSE_POINT, AttrBody::Resident { value })
-                if u32_at(value, 0).is_some_and(|tag| tag & REPARSE_TAG_NAME_SURROGATE != 0) => {
-                    s.surrogate = true;
-                }
+            (ATTR_REPARSE_POINT, body) => {
+                let surrogate = match body {
+                    AttrBody::Resident { value } => u32_at(value, 0).is_some_and(|tag| tag & REPARSE_TAG_NAME_SURROGATE != 0),
+                    AttrBody::NonResident(_) => false,
+                };
+                s.reparse_surrogate = Some(surrogate);
+            }
+            (ATTR_ATTRIBUTE_LIST, body) => {
+                s.missing = match body {
+                    AttrBody::Resident { value } => in_other_records(value, recno),
+                    // The list itself is somewhere else on the disk, so it could be anything.
+                    AttrBody::NonResident(_) => SIZE | REPARSE_POINT,
+                };
+            }
             _ => {}
         }
     }
     Ok(s)
+}
+
+/// Which of the facts in [`BaseRec::missing`] record `recno` doesn't hold itself, according to
+/// its `$ATTRIBUTE_LIST`.
+fn in_other_records(list: &[u8], recno: u64) -> u8 {
+    let Ok(entries) = parse_attribute_list(list) else { return SIZE | REPARSE_POINT };
+    let elsewhere = entries.iter().filter(|e| e.frn.record() != recno);
+    elsewhere.fold(0, |missing, e| {
+        missing
+            | match e.type_code {
+                ATTR_DATA if e.name.is_empty() && e.lowest_vcn == 0 => SIZE,
+                ATTR_REPARSE_POINT => REPARSE_POINT,
+                _ => 0,
+            }
+    })
 }
 
 #[cfg(test)]
@@ -207,7 +248,7 @@ mod tests {
         let mut buf = rb.build();
         let out = parse_chunk(&mut buf, 30, 1024);
         assert_eq!(out.bad, 0);
-        assert_eq!(out.bases, vec![BaseRec { record: 30, seq: 4, is_dir: false, surrogate: false, data_size: Some(300), stream_alloc: 0 }]);
+        assert_eq!(out.bases, vec![BaseRec { record: 30, seq: 4, is_dir: false, surrogate: false, data_size: Some(300), stream_alloc: 0, missing: 0 }]);
         assert_eq!(names(&out), ["Long File Name.txt"]);
         assert_eq!(out.links[0].parent, FileRef::new(5, 5));
     }
@@ -262,9 +303,30 @@ mod tests {
         let mut buf = rb.build();
         let out = parse_chunk(&mut buf, 60, 1024);
         assert!(out.bases.is_empty());
-        assert_eq!(out.patches, vec![ExtPatch { base: FileRef::new(33, 1), data_size: Some(8000), stream_alloc: 0, surrogate: false }]);
+        assert_eq!(out.patches, vec![ExtPatch { base: FileRef::new(33, 1), data_size: Some(8000), stream_alloc: 0, surrogate: false, brings: SIZE }]);
         assert_eq!(out.links[0].child, 33);
         assert_eq!(out.links[0].child_seq, Some(1));
+    }
+
+    #[test]
+    fn what_other_records_hold_is_noted() {
+        let (here, there) = (FileRef::new(33, 1), FileRef::new(60, 9));
+        let missing = |list: &[(u32, u64, FileRef)]| {
+            let mut rb = RecordBuilder::new(1024, 33, 1);
+            rb.flags(RECORD_IN_USE).attribute_list(list).file_name(5, 5, 1, "file", 0, 0);
+            parse_chunk(&mut rb.build(), 33, 1024).bases[0].missing
+        };
+        assert_eq!(missing(&[(ATTR_FILE_NAME, 0, here), (ATTR_FILE_NAME, 0, there), (ATTR_DATA, 0, here), (ATTR_DATA, 7, there)]), 0);
+        assert_eq!(missing(&[(ATTR_FILE_NAME, 0, here), (ATTR_DATA, 0, there)]), SIZE);
+        assert_eq!(missing(&[(ATTR_REPARSE_POINT, 0, there), (ATTR_DATA, 0, there)]), SIZE | REPARSE_POINT);
+
+        // A record that holds a reparse point says so, whether it makes a link or not.
+        for (tag, surrogate) in [(0xA000_0003u32, true), (0x8000_0017, false)] {
+            let mut rb = RecordBuilder::new(1024, 60, 9);
+            rb.flags(RECORD_IN_USE).base(here).resident(ATTR_REPARSE_POINT, "", &tag.to_le_bytes());
+            let patch = parse_chunk(&mut rb.build(), 60, 1024).patches[0];
+            assert_eq!((patch.brings, patch.surrogate), (REPARSE_POINT, surrogate));
+        }
     }
 
     #[test]

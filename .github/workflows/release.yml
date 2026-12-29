@@ -107,6 +107,10 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
+      # These read the runner's own disk, which takes administrator rights. It has them.
+      - name: Test the MFT scan
+        run: cargo test --release --locked --test mft_admin -- --ignored --nocapture --test-threads 1
+
       - name: Install Inno Setup
         env:
           GH_TOKEN: ${{ github.token }}
