@@ -93,7 +93,9 @@ fn a_row_stays_highlighted_while_the_pointer_crosses_its_columns() {
 
 /// Where the path and the last line of the treemap's tooltip are.
 fn tooltip(h: &Harness<'_, App>) -> Option<[egui::Rect; 2]> {
-    Some([h.query_by_label_contains("D:\\folder")?.rect(), h.query_by_label_contains("Type: ")?.rect()])
+    // (With the separator that this system puts between folders.)
+    let folders = Path::new("D:\\").join("folder").display().to_string();
+    Some([h.query_by_label_contains(&folders)?.rect(), h.query_by_label_contains("Type: ")?.rect()])
 }
 
 #[test]
