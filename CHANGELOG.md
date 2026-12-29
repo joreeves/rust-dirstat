@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-29
+
 ### Fixed
 
 - The highlighted row in the tables no longer flickers when the mouse pointer crosses the lines
@@ -291,7 +293,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/joreeves/rust-dirstat/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/joreeves/rust-dirstat/compare/v0.7.3...v0.8.0
 [0.7.3]: https://github.com/joreeves/rust-dirstat/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/joreeves/rust-dirstat/compare/v0.7.1...v0.7.2
