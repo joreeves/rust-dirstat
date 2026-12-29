@@ -19,6 +19,7 @@ use crate::platform::{FILE_MANAGER, IGNORES_CASE, TRASH};
 use crate::scan::{self, Cancelled, Progress};
 use crate::util::{format_count, format_size};
 
+mod flicker;
 mod screenshots;
 mod settings;
 

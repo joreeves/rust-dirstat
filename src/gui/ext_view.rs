@@ -51,6 +51,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
                 let (ext, e) = rows[row.index()];
                 let selected = view.highlight_ext == Some(ext);
                 row.set_selected(selected);
+                columns.highlight(&mut row);
                 row.col(|ui| {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
                     let [cr, cg, cb] = ext_color(tree, ext);
@@ -60,6 +61,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &View, actions: &mut Vec<Actio
                 row.col(|ui| right(ui, format_size(e.bytes)));
                 row.col(|ui| right(ui, format!("{:.1}", percent(e.bytes, total))));
                 row.col(|ui| right(ui, format_count(e.files)));
+                columns.note_pointer(&row);
                 if row.response().clicked() {
                     actions.push(Action::HighlightExt(if selected { None } else { Some(ext) }));
                 }

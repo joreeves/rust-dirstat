@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, pos2,
+    self, Align2, Color32, ColorImage, FontId, Pos2, Rect, RectAlign, Response, RichText, Sense, Stroke, StrokeKind,
+    TextureHandle, TextureOptions, Tooltip, Vec2, pos2,
 };
 
 use super::actions::{Action, context_menu};
@@ -68,6 +68,8 @@ pub struct TreemapView {
     /// Bumped whenever the tree changes.
     generation: u64,
     context_node: Option<NodeId>,
+    /// The tooltip on screen: its size, and which side of the pointer it is on.
+    tooltip: Option<(Vec2, RectAlign)>,
     /// Screen area of the treemap in the last frame.
     last_rect: Option<Rect>,
 }
@@ -250,13 +252,13 @@ pub fn show(ui: &mut egui::Ui, source: &Source, view: &mut View, tm: &mut Treema
         tm.context_node = hovered.map(|i| layout.items[i].node);
     }
 
-    let response = match hovered {
-        Some(i) => response.on_hover_ui_at_pointer(|ui| match source {
+    match hovered {
+        Some(i) => tooltip_at_pointer(&response, &mut tm.tooltip, |ui| match source {
             Source::Scan(tree) => tooltip(ui, tree, view.zoom, layout, i),
             Source::Diff(diff) => diff_view::tooltip(ui, diff, layout.items[i].node),
         }),
-        None => response,
-    };
+        None => tm.tooltip = None,
+    }
     let context_node = tm.context_node;
     response.context_menu(|ui| {
         if let Some(id) = context_node.filter(|&id| tree.is_reachable(id)) {
@@ -266,6 +268,42 @@ pub fn show(ui: &mut egui::Ui, source: &Source, view: &mut View, tm: &mut Treema
             }
         }
     });
+}
+
+/// Which sides of the pointer a tooltip can be on, the best one first.
+const TOOLTIP_SIDES: [RectAlign; 4] = [RectAlign::BOTTOM_START, RectAlign::TOP_START, RectAlign::BOTTOM_END, RectAlign::TOP_END];
+/// How far from the pointer it is.
+const TOOLTIP_GAP: f32 = 12.0;
+
+/// Like [`Response::on_hover_ui_at_pointer`], for a tooltip that says something else for every
+/// tile. `shown` is what is remembered about it from frame to frame.
+///
+/// egui lays a tooltip out as wide as it was in the last frame, and places it as if it still had
+/// that size. With other text in it, it would be in the wrong place for one frame when the pointer
+/// gets to another tile. That shows near the bottom of the window, where it goes above the pointer.
+fn tooltip_at_pointer(response: &Response, shown: &mut Option<(Vec2, RectAlign)>, contents: impl FnOnce(&mut egui::Ui)) {
+    let before = *shown;
+    // It stays on its side of the pointer for as long as it fits there, instead of jumping to and
+    // fro between a tile with a short path and one with a long path.
+    let side = before.map_or(TOOLTIP_SIDES[0], |(_, side)| side);
+    let mut tooltip = Tooltip::for_enabled(response).at_pointer().gap(TOOLTIP_GAP);
+    tooltip.popup = tooltip.popup.align(side).align_alternatives(&TOOLTIP_SIDES);
+    let area = tooltip.show(|ui| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        contents(ui);
+    });
+    let ctx = &response.ctx;
+    *shown = area.zip(ctx.pointer_hover_pos()).map(|(area, pointer)| {
+        let size = area.response.rect.size();
+        let sides = std::iter::once(side).chain(TOOLTIP_SIDES);
+        let side = RectAlign::find_best_align(sides, ctx.content_rect(), Rect::from_pos(pointer), TOOLTIP_GAP, size);
+        (size, side.unwrap_or_default())
+    });
+    // Now that its size is known, do this frame over before anyone sees it. (When it has just
+    // opened, egui keeps it invisible for the first frame.)
+    if before.is_some() && shown.is_some() && *shown != before {
+        ctx.request_discard("the treemap's tooltip has another size");
+    }
 }
 
 fn tooltip(ui: &mut egui::Ui, tree: &Tree, zoom: NodeId, layout: &Layout, i: usize) {

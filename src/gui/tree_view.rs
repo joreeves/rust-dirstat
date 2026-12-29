@@ -56,6 +56,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                 let (id, depth) = view.rows[row.index()];
                 let n = tree.node(id);
                 row.set_selected(view.selected == Some(id));
+                columns.highlight(&mut row);
                 row.col(|ui| {
                     ui.add_space(f32::from(depth) * 16.0);
                     if n.is_dir() && !n.children.is_empty() {
@@ -94,6 +95,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, view: &mut View, actions: &mut Vec<A
                         right(ui, format_count(n.dirs));
                     }
                 });
+                columns.note_pointer(&row);
                 let response = row.response();
                 if response.double_clicked() {
                     actions.push(if n.is_dir() { Action::Toggle(id) } else { Action::Open(id) });
