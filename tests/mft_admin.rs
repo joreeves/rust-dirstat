@@ -143,7 +143,14 @@ fn mft_matches_walk_on_system32() {
     let walk = scan::scan(&target, Method::Walk, &Progress::new()).expect("walk scan");
     let (a, b) = (listing(&mft), listing(&walk));
     let common: Vec<_> = b.keys().filter(|k| a.contains_key(*k)).collect();
-    let mut differ: Vec<_> = common.iter().filter(|k| a[**k] != b[**k]).map(|k| (k.as_str(), a[*k], b[*k])).collect();
+    // Windows is writing to some of these files. The walk gets an old size for those, so where
+    // the two disagree the file itself is asked. (And not the folders, which only add up files.)
+    let wrong = |k: &str| {
+        let ((is_dir, is_link, size), walked) = (a[k], b[k]);
+        let same_kind = (is_dir, is_link) == (walked.0, walked.1);
+        !(same_kind && (is_dir || size == walked.2 || fs::metadata(target.join(k)).is_ok_and(|m| m.len() == size)))
+    };
+    let mut differ: Vec<_> = common.iter().filter(|k| wrong(k)).map(|k| (k.as_str(), a[*k], b[*k])).collect();
     differ.sort_by_key(|(_, x, y)| std::cmp::Reverse(x.2.abs_diff(y.2)));
     println!(
         "System32: MFT {} entries in {:?}, walk {} entries in {:?} ({} unreadable), {} common, {} differ",

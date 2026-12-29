@@ -218,7 +218,7 @@ cargo test --release --test mft_admin -- --ignored --nocapture
 ```
 
 - **Fixture comparison:** builds a set of test files (hard links, alternate streams, a compressed file, a junction, Unicode names, deep nesting), then requires both scans to match exactly.
-- **System32 comparison:** scans `C:\Windows\System32` both ways and allows at most 0.1% of entries to differ.
+- **System32 comparison:** scans `C:\Windows\System32` both ways and allows at most 0.1% of entries to differ. For files that Windows is writing to, which a walk sees with an old size, it asks for the size of the file itself.
 - **Whole drive:** scans the system drive, and checks that files are reported while the MFT is still being read.
 
 **Screenshots.** The README screenshots are rendered by a headless test from made-up data. To regenerate them after a UI change:

@@ -46,8 +46,11 @@ fn an_mft_scan_shows_its_tree_while_it_reads() {
     let readable = 4096 + 4 * 1024 * 1024;
     scan_mft(&mut h, SlowVolume { volume: big_volume(3 * 4096), readable, released: released.clone() });
 
+    // The tree can be a little ahead of the treemap, so this waits for a tile of the largest folder.
     wait(&mut h, "the first files in the treemap", |app| {
-        app.treemap.is_current() && app.loaded.as_ref().is_some_and(|l| l.tree.node(l.tree.root()).files > 1000)
+        let Some(t) = app.loaded.as_ref().map(|l| &l.tree).filter(|t| t.node(t.root()).files > 1000) else { return false };
+        let leaf = t.dominant_leaf(t.root());
+        app.treemap.is_current() && app.treemap.tile_center(t, leaf).is_some()
     });
     h.get_by_label("File types");
     h.get_by_label("Scanning T:\\");
@@ -57,7 +60,6 @@ fn an_mft_scan_shows_its_tree_while_it_reads() {
     assert!(app.scan.is_some() && view(app).scanning);
     let root = tree(app).node(tree(app).root());
     let (files, largest) = (root.files, root.children[0]);
-    assert!(app.treemap.tile_center(tree(app), tree(app).dominant_leaf(largest)).is_some());
     let name = tree(app).node(largest).name().to_string();
     h.get_by_label(&format!("📁 {name}")).click();
     h.run_steps(2);
