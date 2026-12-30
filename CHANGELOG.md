@@ -6,6 +6,8 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-30
+
 ### Added
 
 - **Size on disk.** The tree has a new column, **On disk**, with how much of the disk the files take
@@ -324,7 +326,8 @@ First release.
   the status bar. `dirstat check-update` does the same from a terminal. Set
   `DIRSTAT_NO_UPDATE_CHECK=1` to turn it off.
 
-[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/joreeves/rust-dirstat/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/joreeves/rust-dirstat/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/joreeves/rust-dirstat/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/joreeves/rust-dirstat/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/joreeves/rust-dirstat/compare/v0.7.3...v0.8.0
