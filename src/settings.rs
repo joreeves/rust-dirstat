@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::ValueEnum;
 use eframe::egui::ThemePreference;
@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::model::Measure;
 use crate::scan::{MAX_THREADS, Method};
+use crate::util::replace_file;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -141,7 +142,10 @@ impl Store {
         let text = self.settings.to_json();
         if text != self.saved {
             let file = self.file.as_deref().ok_or_else(|| io::Error::new(ErrorKind::NotFound, "there is no folder for them"))?;
-            replace(file, &text)?;
+            if let Some(folder) = file.parent() {
+                fs::create_dir_all(folder)?;
+            }
+            replace_file(file, |out| out.write_all(text.as_bytes()))?;
             self.saved = text;
         }
         Ok(())
@@ -157,25 +161,6 @@ pub fn default_file() -> Option<PathBuf> {
         folder("XDG_CONFIG_HOME").or_else(|| folder("HOME").map(|home| home.join(".config")))
     };
     Some(settings?.join(crate::APP_NAME).join("settings.json"))
-}
-
-/// Puts `text` in `file` in one go: whatever happens meanwhile, the file has either its old
-/// contents or all of the new ones.
-fn replace(file: &Path, text: &str) -> io::Result<()> {
-    if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    // A name of its own, because another window may be saving too.
-    let new = file.with_extension(format!("{}.tmp", std::process::id()));
-    let written = fs::File::create(&new).and_then(|mut out| {
-        out.write_all(text.as_bytes())?;
-        out.sync_all()
-    });
-    let replaced = written.and_then(|()| fs::rename(&new, file));
-    if replaced.is_err() {
-        let _ = fs::remove_file(&new);
-    }
-    replaced
 }
 
 #[cfg(test)]

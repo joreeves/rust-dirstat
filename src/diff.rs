@@ -1,4 +1,5 @@
-//! Comparing two scans ("diff mode").
+//! Comparing two scans ("diff mode"). Either can be a saved one, for example to see what has changed
+//! since.
 //!
 //! [`Diff::new`] matches two trees by path and builds one combined tree whose node sizes are the
 //! bytes that differ. Identical items get size 0, so the usual tree table sorts folders by how
@@ -16,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use crate::model::{NodeId, ScanInfo, Tree, flags};
 use crate::platform::IGNORES_CASE;
-use crate::scan::{self, Cancelled, Method, Progress};
+use crate::saved;
+use crate::scan::{Cancelled, Method, Progress};
 use crate::util::{format_count, format_size};
 
 /// One of the two compared locations.
@@ -138,7 +140,10 @@ impl Entry {
 /// One compared location.
 #[derive(Clone, Debug)]
 pub struct Location {
+    /// Empty for a saved scan of several locations, whose items have full paths.
     pub root: PathBuf,
+    /// What to call it: its path, or the paths of several locations.
+    pub name: String,
     pub size: u64,
     pub files: u64,
     pub dirs: u64,
@@ -148,7 +153,24 @@ pub struct Location {
 impl Location {
     fn of(tree: &Tree) -> Self {
         let root = tree.node(tree.root());
-        Self { root: tree.root_path().to_path_buf(), size: root.size, files: root.files, dirs: root.dirs, info: tree.info.clone() }
+        Self {
+            root: tree.root_path().to_path_buf(),
+            name: tree.path_or_name(tree.root()),
+            size: root.size,
+            files: root.files,
+            dirs: root.dirs,
+            info: tree.info.clone(),
+        }
+    }
+
+    /// Its name and, for a saved scan, how old that is.
+    pub fn title(&self) -> String {
+        if self.info.file.is_some() { format!("{} ({})", self.name, self.info.ago()) } else { self.name.clone() }
+    }
+
+    /// How the sizes got here: the method of the scan, or from a saved one.
+    pub fn source(&self) -> &'static str {
+        if self.info.file.is_some() { "saved scan" } else { self.info.method }
     }
 }
 
@@ -240,7 +262,8 @@ impl Diff {
         let (lroot, rroot) = (left.node(left.root()), right.node(right.root()));
         let mut tree = Tree::new(PathBuf::new());
         let root = tree.root();
-        tree.set_name(root, &format!("{}  ↔  {}", left.root_path().display(), right.root_path().display()));
+        let locations = [Location::of(left), Location::of(right)];
+        tree.set_name(root, &format!("{}  ↔  {}", locations[0].title(), locations[1].title()));
         let mut b = Builder {
             tree,
             entries: vec![Entry { left: lroot.size, right: rroot.size, changes: 0, status: Status::of_sizes(lroot.size, rroot.size) }],
@@ -308,7 +331,8 @@ impl Diff {
             }
         }
         let elapsed = left.info.elapsed.max(right.info.elapsed) + start.elapsed();
-        Self { tree, entries, left: Location::of(left), right: Location::of(right), totals, elapsed }
+        let [left, right] = locations;
+        Self { tree, entries, left, right, totals, elapsed }
     }
 
     pub fn entry(&self, id: NodeId) -> &Entry {
@@ -362,7 +386,7 @@ impl Diff {
         if !self.entry(id).on(side) {
             return None;
         }
-        self.tree.path_under(&self.location(side).root, id)
+        self.tree.path_under(&self.location(side).root, id).filter(|path| !path.as_os_str().is_empty())
     }
 
     /// `relative_path`, or the node's name where there is no path (the root, synthetic nodes).
@@ -391,15 +415,15 @@ pub fn format_delta(left: u64, right: u64) -> String {
     }
 }
 
-/// Scans both locations at the same time. If one side fails, the other is cancelled and that
-/// failure is returned.
+/// Scans both locations at the same time, or opens them if they are saved scans. If one side fails,
+/// the other is cancelled and that failure is returned.
 fn scan_both(paths: [&Path; 2], method: Method, threads: Option<usize>, progress: [&Progress; 2]) -> anyhow::Result<[Tree; 2]> {
     let results = std::thread::scope(|s| {
         let jobs = [0, 1].map(|i| {
             std::thread::Builder::new()
                 .name(format!("scan-{}", ["left", "right"][i]))
                 .spawn_scoped(s, move || {
-                    let result = scan::with_threads(threads, || scan::scan(paths[i], method, progress[i]));
+                    let result = saved::open_or_scan(paths[i], method, threads, progress[i]).map(|saved| saved.tree);
                     if result.is_err() {
                         progress[1 - i].cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -413,7 +437,8 @@ fn scan_both(paths: [&Path; 2], method: Method, threads: Option<usize>, progress
     });
     let [left, right] = results;
     let side = |result: anyhow::Result<Tree>, side: Side| {
-        result.map_err(|e| if e.is::<Cancelled>() { e } else { e.context(format!("could not scan the {} side", side.label())) })
+        let doing = if saved::is_file(paths[side as usize]) { "open" } else { "scan" };
+        result.map_err(|e| if e.is::<Cancelled>() { e } else { e.context(format!("could not {doing} the {} side", side.label())) })
     };
     match (side(left, Side::Left), side(right, Side::Right)) {
         (Ok(l), Ok(r)) => Ok([l, r]),
@@ -423,8 +448,9 @@ fn scan_both(paths: [&Path; 2], method: Method, threads: Option<usize>, progress
     }
 }
 
-/// Scans both locations, each with this many `threads` (see [`scan::with_threads`]), and compares
-/// them. Calls `matching` in between: when both have been scanned and are about to be matched.
+/// Scans both locations, each with this many `threads` (see
+/// [`with_threads`](crate::scan::with_threads)), and compares them. A location can also be a saved
+/// scan. Calls `matching` in between: when both are there and are about to be matched.
 pub fn compare(
     paths: [&Path; 2],
     method: Method,

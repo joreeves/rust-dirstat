@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+use anyhow::Context;
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
 use dirstat::cli::{DiffReportOptions, ReportOptions, print_diff_report, print_report};
 use dirstat::model::Measure;
+use dirstat::saved::{self, Saved};
 use dirstat::scan::{self, Cancelled, Method, Progress};
 use dirstat::update::Installed;
 use dirstat::util::{format_count, format_size};
@@ -26,7 +28,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Open the graphical interface (the default), optionally scanning PATHS right away
-    /// (several drives or folders are combined into one view).
+    /// (several drives or folders are combined into one view). A saved scan is opened.
     Gui {
         paths: Vec<PathBuf>,
         /// How to scan [default: as chosen in the window last].
@@ -36,10 +38,11 @@ enum Command {
         #[arg(long)]
         compare: bool,
     },
-    /// Scan a drive or folder and print a report (and optionally export CSV/JSON).
+    /// Scan a drive or folder, or open a saved scan, and print a report (and optionally save the scan
+    /// or export CSV/JSON).
     Scan(ScanArgs),
-    /// Compare two drives or folders: scan both and report what is only on one side and what
-    /// differs in size (items are matched by path; file contents aren't compared).
+    /// Compare two drives, folders or saved scans: report what is only on one side and what differs in
+    /// size (items are matched by path; file contents aren't compared).
     #[command(visible_alias = "compare")]
     Diff(DiffArgs),
     /// Check GitHub for a newer release.
@@ -55,7 +58,8 @@ fn thread_count() -> RangedU64ValueParser<usize> {
 
 #[derive(Args)]
 struct ScanArgs {
-    /// Drives or folders to scan, e.g. D:\Projects or /home. Several are combined into one report.
+    /// Drives or folders to scan, e.g. D:\Projects or /home. Several are combined into one report. Or
+    /// one saved scan.
     #[arg(required = true, num_args = 1..)]
     paths: Vec<PathBuf>,
     /// auto = MFT when elevated on NTFS, else walk.
@@ -80,6 +84,9 @@ struct ScanArgs {
     /// Largest files listed.
     #[arg(long, default_value_t = 10)]
     files: usize,
+    /// Save the scan, to open or compare it later. The name gets the ending .dirstat if it has none.
+    #[arg(long, value_name = "FILE")]
+    save: Option<PathBuf>,
     /// Write every file and folder to a CSV file.
     #[arg(long, value_name = "FILE")]
     csv: Option<PathBuf>,
@@ -102,9 +109,9 @@ struct ScanArgs {
 
 #[derive(Args)]
 struct DiffArgs {
-    /// The left drive or folder, e.g. D:\Photos or /home/me/Photos.
+    /// The left drive or folder, e.g. D:\Photos or /home/me/Photos, or a saved scan.
     left: PathBuf,
-    /// The right drive or folder, e.g. E:\Photos or /mnt/backup/Photos.
+    /// The right drive or folder, e.g. E:\Photos or /mnt/backup/Photos, or a saved scan.
     right: PathBuf,
     /// auto = MFT when elevated on NTFS, else walk.
     #[arg(long, value_enum, default_value_t = Method::Auto)]
@@ -310,8 +317,17 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
             records
         )
     };
-    let work = || scan::with_threads(args.threads, || scan::scan_many(&args.paths, args.method, &progress));
-    let mut tree = with_progress(args.quiet, status, work)?;
+    let work = || match &args.paths[..] {
+        [path] => saved::open_or_scan(path, args.method, args.threads, &progress),
+        paths if paths.iter().any(|path| saved::is_file(path)) => {
+            anyhow::bail!("a saved scan can't be combined with another location")
+        }
+        paths => {
+            let tree = scan::with_threads(args.threads, || scan::scan_many(paths, args.method, &progress))?;
+            Ok(Saved { tree, locations: paths.iter().map(|path| scan::normalize_root(path)).collect() })
+        }
+    };
+    let Saved { mut tree, locations } = with_progress(args.quiet, status, work)?;
     tree.set_measure(args.by);
 
     let mut out = std::io::stdout().lock();
@@ -332,6 +348,10 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
         }
         writeln!(out, "  unreadable    {}", format_count(tree.info.unreadable))?;
         writeln!(out, "  tree nodes    {}", format_count(tree.arena_len() as u64))?;
+    }
+    if let Some(file) = args.save.map(saved::with_extension) {
+        saved::save(&tree, &locations, &file).with_context(|| format!("could not save the scan to {}", file.display()))?;
+        writeln!(out, "\nSaved the scan to {}", file.display())?;
     }
     if let Some(csv) = &args.csv {
         let file = std::io::BufWriter::new(std::fs::File::create(csv)?);

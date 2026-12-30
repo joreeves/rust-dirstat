@@ -15,6 +15,7 @@ A WinDirStat-style disk usage analyzer for Windows and Linux, written in Rust. I
 - **Results while it scans.** The tree, the file types and the treemap fill in as a scan runs, so you can start looking around right away.
 - **Several drives at once.** Select drives and scan them together into one combined view.
 - **Compare two drives or folders**, such as a disk and its backup. You see what is only on one side and what differs in size.
+- **Save scans** and open them again later, or compare one with today to see what has grown.
 - **Size and size on disk.** Two columns show how much is in the files and how much of the disk they take up, which is less for compressed files or ones kept online. The order, the percentages and the treemap go by whichever you choose.
 - **Linked views.** Clicking a tile selects it in the tree, and the reverse. Double-click a tile to zoom into it. Click a file type to highlight its tiles.
 - **Adjustable columns.** Drag the line between two columns to move it. Double-click a line to get the default widths back.
@@ -57,7 +58,9 @@ Click **↔ Compare…** and choose a left and a right location: a drive, a fold
   Click a kind of difference in the side panel to highlight its tiles.
 - **Right-click** an item to reveal it, or copy its path, on either side.
 - **Rescan** compares the same two locations again.
-- **Export** writes one CSV row per difference.
+- **Save** has an export to CSV, with one row per difference.
+
+Either side can also be a [saved scan](#saved-scans): click **Saved scan…** next to it. That shows what has changed since, for example what has filled up a drive.
 
 ## Download
 
@@ -124,6 +127,17 @@ While a scan runs, what it has found so far is already on screen, and the tree, 
 - **One folder or drive again:** right-click it and choose **Rescan this folder**. It is emptied and fills up again while it is read, and everything around it stays on screen. Here **Cancel** puts back what it held before.
 - **MFT scans** also show how much of the file table they have read. It lists files in no particular order, so any folder can still grow until all of it has been read, which takes seconds.
 
+### Saved scans
+
+**💾 Save** in the toolbar has **Save scan…**, which writes the scan on screen to a `.dirstat` file, and **Open saved scan…**, which shows it again: the full tree, the file types and the treemap. A scan of a million files takes about 10 MB and opens in about a second.
+
+- **It shows how things were.** The status bar says how old the scan is. **Open** and **Reveal** in the right-click menu go to what is in that place now, if there still is something.
+- **Deleting and rescanning single folders are off,** because the disk may have changed since. **Rescan** scans the same drives or folder again.
+- **To see what has changed since,** open the saved scan and click **↔ Compare…**. The saved scan and its location as it is now are already filled in.
+- **Someone else's saved scan** opens too, also one from another system.
+- **What is in the file:** the name and both sizes of every file and folder, and what was scanned when. No contents. Keep in mind that names can be private before you pass one on.
+- **The format** is described at the top of [src/saved.rs](src/saved.rs). For other programs, export to CSV or JSON instead, also in the **Save** menu.
+
 ### Size or size on disk
 
 **Measure by** in the toolbar decides which of the two sizes counts: for the order of the tree, the percentages, the file types and the areas in the treemap. The other one is dimmed in the tree. What the difference is, is under [How sizes are counted](#how-sizes-are-counted).
@@ -152,15 +166,19 @@ From a terminal:
 rust-dirstat gui D:\Projects             # open the window and scan right away
 rust-dirstat gui C:\ D:\                 # several drives/folders in one view
 rust-dirstat gui --compare D:\ E:\Backup # open the window comparing two locations
+rust-dirstat gui before.dirstat          # open a saved scan
 
 rust-dirstat scan D:\Projects            # text report
 rust-dirstat scan C:\ D:\ --top 10       # one report covering both drives
 rust-dirstat scan C:\ --depth 2 --files 20 --extensions 10 --stats
 rust-dirstat scan D:\ --by disk           # go by how much of the disk the files take up
 rust-dirstat scan D:\ --csv d.csv --json d.json --json-depth 3
+rust-dirstat scan D:\ --save before.dirstat   # save the scan, to open or compare it later
+rust-dirstat scan before.dirstat         # report on a saved scan
 
 rust-dirstat diff D:\ E:\Backup          # compare two drives/folders (alias: compare)
 rust-dirstat diff D:\Photos E:\Photos --depth 2 --files 20 --csv differences.csv
+rust-dirstat diff before.dirstat D:\     # what has changed since that scan
 rust-dirstat check-update                # is there a newer release?
 rust-dirstat update                      # install it (copies installed with setup.exe)
 rust-dirstat --version
@@ -277,13 +295,14 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into folders while the reading goes on, and reports each item as soon as its place is known. |
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |
 | `src/gui/` | eframe app. `mod.rs` holds its state and puts each frame together |
-| `src/gui/scan_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, comparisons, deletes and exports, updating the app, and file dialogs |
+| `src/gui/scan_job.rs`, `open_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, opening saved ones, comparisons, deletes, saves and exports, updating the app, and file dialogs |
 | `src/gui/task.rs` | Runs a piece of work on a thread and hands its result to a later frame |
 | `src/gui/toolbar.rs`, `screens.rs`, `settings.rs` | The toolbar and status bar; the welcome and progress screens; the Settings dialog |
 | `src/gui/tree_view.rs`, `ext_view.rs`, `diff_view.rs`, `columns.rs` | The tables: the tree, the file types and a comparison. `columns.rs` sizes their columns and moves the lines between them |
 | `src/gui/treemap_view.rs` | The treemap panel, which is rendered on a background thread and uploaded as a texture |
 | `src/diff.rs` | Comparing two scans: matches the trees by path into one tree sized by the bytes that differ, with per-item left/right sizes and status |
 | `src/export.rs`, `src/cli.rs` | CSV/JSON writers and the text reports |
+| `src/saved.rs` | Saved scans: the format of the file, and reading it without trusting anything in it |
 | `src/settings.rs` | What the window remembers, and the file it is in |
 | `src/update.rs` | Update check against the latest GitHub release; downloads and starts its installer |
 | `src/platform.rs`, `src/platform/windows.rs`, `src/platform/linux.rs` | What differs between Windows and Linux: drives and mount points, admin rights, opening files, and the names for things |

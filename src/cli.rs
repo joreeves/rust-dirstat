@@ -36,6 +36,9 @@ pub fn print_report(tree: &Tree, opts: &ReportOptions, out: &mut impl Write) -> 
         format_count(root.dirs)
     )?;
     write!(out, "Scanned with {} in {:.2} s", info.method, info.elapsed.as_secs_f64())?;
+    if tree.is_saved() {
+        write!(out, ", {}", info.ago())?;
+    }
     if let Some(note) = &info.note {
         write!(out, " ({note})")?;
     }
@@ -147,11 +150,11 @@ pub fn print_diff_report(diff: &Diff, opts: &DiffReportOptions, out: &mut impl W
         write!(
             out,
             "{label} {}  {} in {} files, {} folders ({}",
-            loc.root.display(),
+            loc.title(),
             format_size(loc.size),
             format_count(loc.files),
             format_count(loc.dirs),
-            loc.info.method
+            loc.source()
         )?;
         if let Some(note) = &loc.info.note {
             write!(out, "; {note}")?;

@@ -66,23 +66,23 @@ impl App {
             if ui.add_enabled(zoomed, Button::new("🔍 Zoom out")).on_hover_text("Show the parent folder in the treemap").clicked() {
                 actions.push(Action::ZoomOut);
             }
-            ui.add_enabled_ui(ready, |ui| {
-                ui.menu_button("💾 Export", |ui| {
-                    if self.compared.is_some() {
-                        if ui.button("CSV (one row per difference)…").clicked() {
-                            actions.push(Action::Export(ExportFormat::Csv));
+            ui.add_enabled_ui(idle, |ui| {
+                ui.menu_button("💾 Save", |ui| {
+                    let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
+                        if ui.add_enabled(enabled, Button::new(label)).clicked() {
+                            actions.push(action);
                             ui.close();
                         }
+                    };
+                    item(ui, self.loaded.is_some(), "Save scan…", Action::SaveScan);
+                    item(ui, true, "Open saved scan…", Action::OpenSaved);
+                    ui.separator();
+                    if self.compared.is_some() {
+                        item(ui, true, "Export as CSV (one row per difference)…", Action::Export(ExportFormat::Csv));
                         return;
                     }
-                    if ui.button("CSV (one row per file and folder)…").clicked() {
-                        actions.push(Action::Export(ExportFormat::Csv));
-                        ui.close();
-                    }
-                    if ui.button("JSON (nested tree)…").clicked() {
-                        actions.push(Action::Export(ExportFormat::Json));
-                        ui.close();
-                    }
+                    item(ui, ready, "Export as CSV (one row per file and folder)…", Action::Export(ExportFormat::Csv));
+                    item(ui, ready, "Export as JSON (nested tree)…", Action::Export(ExportFormat::Json));
                 });
             });
             ui.separator();
@@ -167,7 +167,13 @@ impl App {
             if l.view.scanning {
                 ui.label(format!("{totals}  •  so far"));
             } else {
-                ui.label(format!("{totals}  •  {} in {:.1} s", t.info.method, t.info.elapsed.as_secs_f64()));
+                let how = format!("{} in {:.1} s", t.info.method, t.info.elapsed.as_secs_f64());
+                match &t.info.file {
+                    Some(file) => ui
+                        .label(format!("{totals}  •  saved scan, made {}", t.info.ago()))
+                        .on_hover_text(format!("{}\nScanned with {how}", file.display())),
+                    None => ui.label(format!("{totals}  •  {how}")),
+                };
             }
             unreadable_label(ui, t.info.unreadable);
             if let Some(sel) = l.view.selected.filter(|&s| t.is_reachable(s)) {
@@ -178,7 +184,7 @@ impl App {
             }
         } else if let Some(c) = &self.compared {
             let d = &c.diff;
-            let (lm, rm) = (d.left.info.method, d.right.info.method);
+            let (lm, rm) = (d.left.source(), d.right.source());
             let method = if lm == rm { lm.to_string() } else { format!("{lm} + {rm}") };
             ui.label(format!(
                 "Left {}  •  Right {}  •  {} differences  •  {} in {:.1} s",

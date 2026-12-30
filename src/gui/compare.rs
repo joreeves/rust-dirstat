@@ -1,5 +1,5 @@
 //! Comparisons in the window: the dialog that asks for the two locations, scanning and
-//! matching them, and showing the result.
+//! matching them, and showing the result. Either location can also be a saved scan.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use super::view::View;
 use super::{App, diff_view};
 use crate::diff::{self, Diff, Side};
 use crate::platform::IGNORES_CASE;
+use crate::saved;
 use crate::scan::{self, Cancelled, Progress};
 
 /// A comparison on screen.
@@ -83,7 +84,7 @@ impl CompareDialog {
         self.check.ask |= ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true)));
         let paths = [&self.left, &self.right].map(|text| PathBuf::from(text.trim()));
         if paths.iter().any(|path| path.as_os_str().is_empty()) {
-            return Err("Choose a drive or folder for both sides.");
+            return Err("Choose a drive, folder or saved scan for both sides.");
         }
         let check = &mut self.check;
         if let Some(result) = check.task.as_ref().and_then(Task::poll) {
@@ -109,11 +110,12 @@ impl CompareDialog {
 
 /// Whether `left` and `right` can be compared.
 fn comparable([left, right]: &[PathBuf; 2]) -> Verdict {
-    if !left.is_dir() {
-        return Err("The left location isn't a drive or folder.");
+    let usable = |path: &Path| path.is_dir() || (saved::is_file(path) && saved::is_saved_scan(path));
+    if !usable(left) {
+        return Err("The left location isn't a drive, folder or saved scan.");
     }
-    if !right.is_dir() {
-        return Err("The right location isn't a drive or folder.");
+    if !usable(right) {
+        return Err("The right location isn't a drive, folder or saved scan.");
     }
     let (l, r) = (scan::normalize_root(left), scan::normalize_root(right));
     if l == r || (IGNORES_CASE && l.to_string_lossy().to_lowercase() == r.to_string_lossy().to_lowercase()) {
@@ -181,11 +183,14 @@ impl App {
     }
 
     /// Opens the Compare dialog, filled in with the comparison or scan on screen (or the first
-    /// two drives).
+    /// two drives). A saved scan is paired up with the same location as it is now.
     pub(super) fn open_compare_dialog(&mut self) {
         let text = |p: &Path| p.display().to_string();
         let (left, right) = if let Some(c) = &self.compared {
             (text(&c.paths[0]), text(&c.paths[1]))
+        } else if let Some((file, l)) = self.loaded.as_ref().and_then(|l| Some((l.tree.info.file.as_ref()?, l))) {
+            let now = if let [location] = &l.targets[..] { text(location) } else { String::new() };
+            (text(file), now)
         } else {
             let drives: Vec<&PathBuf> = self.drives.iter().map(|d| &d.root).collect();
             let left = match &self.loaded {
@@ -208,12 +213,13 @@ impl App {
             if choosing {
                 ui.disable();
             }
-            ui.set_width(600.0);
+            ui.set_width(650.0);
             ui.heading("Compare two drives or folders");
             ui.add_space(4.0);
             ui.label("Both are scanned, then matched item by item: the result shows what is on one side only and what differs in size.");
+            ui.label("To see what has changed since a scan you saved, choose that saved scan for one side.");
             ui.add_space(10.0);
-            egui::Grid::new("compare-fields").num_columns(4).spacing([8.0, 8.0]).show(ui, |ui| {
+            egui::Grid::new("compare-fields").num_columns(5).spacing([8.0, 8.0]).show(ui, |ui| {
                 for (side, field) in [(Side::Left, &mut dialog.left), (Side::Right, &mut dialog.right)] {
                     ui.label(if side == Side::Left { "Left:" } else { "Right:" });
                     // A fixed size: in a grid, a text field would otherwise shrink to nothing.
@@ -230,6 +236,9 @@ impl App {
                     });
                     if ui.button("Browse…").clicked() {
                         actions.push(Action::BrowseCompare(side));
+                    }
+                    if ui.button("Saved scan…").clicked() {
+                        actions.push(Action::BrowseCompareSaved(side));
                     }
                     ui.end_row();
                 }

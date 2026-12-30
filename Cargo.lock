@@ -3285,6 +3285,7 @@ dependencies = [
  "egui_extras",
  "egui_kittest",
  "egui_system_font_provider",
+ "flate2",
  "rayon",
  "resvg",
  "rfd",

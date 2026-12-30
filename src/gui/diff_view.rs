@@ -132,7 +132,7 @@ pub fn summary(ui: &mut egui::Ui, diff: &Diff, view: &View, show_identical: bool
     for (label, loc) in [("Left", &diff.left), ("Right", &diff.right)] {
         ui.horizontal(|ui| {
             ui.strong(label);
-            ui.add(egui::Label::new(RichText::new(loc.root.display().to_string()).monospace()).truncate());
+            ui.add(egui::Label::new(RichText::new(loc.title()).monospace()).truncate());
         });
         ui.label(format!("{} in {} files, {} folders", format_size(loc.size), format_count(loc.files), format_count(loc.dirs)));
         ui.add_space(4.0);
