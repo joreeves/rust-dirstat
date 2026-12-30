@@ -15,6 +15,7 @@ A WinDirStat-style disk usage analyzer for Windows and Linux, written in Rust. I
 - **Results while it scans.** The tree, the file types and the treemap fill in as a scan runs, so you can start looking around right away.
 - **Several drives at once.** Select drives and scan them together into one combined view.
 - **Compare two drives or folders**, such as a disk and its backup. You see what is only on one side and what differs in size.
+- **Size and size on disk.** Two columns show how much is in the files and how much of the disk they take up, which is less for compressed files or ones kept online. The order, the percentages and the treemap go by whichever you choose.
 - **Linked views.** Clicking a tile selects it in the tree, and the reverse. Double-click a tile to zoom into it. Click a file type to highlight its tiles.
 - **Adjustable columns.** Drag the line between two columns to move it. Double-click a line to get the default widths back.
 - **File actions** (right-click): Open, Reveal in Explorer (or your file manager), Copy path, Rescan folder, Move to Recycle Bin (or Trash).
@@ -123,6 +124,10 @@ While a scan runs, what it has found so far is already on screen, and the tree, 
 - **One folder or drive again:** right-click it and choose **Rescan this folder**. It is emptied and fills up again while it is read, and everything around it stays on screen. Here **Cancel** puts back what it held before.
 - **MFT scans** also show how much of the file table they have read. It lists files in no particular order, so any folder can still grow until all of it has been read, which takes seconds.
 
+### Size or size on disk
+
+**Measure by** in the toolbar decides which of the two sizes counts: for the order of the tree, the percentages, the file types and the areas in the treemap. The other one is dimmed in the tree. What the difference is, is under [How sizes are counted](#how-sizes-are-counted).
+
 ### Settings
 
 **⚙ Settings** in the toolbar has these. Changes count right away.
@@ -133,7 +138,7 @@ While a scan runs, what it has found so far is already on screen, and the tree, 
 | **Theme** | Same as the system | Or always light, or always dark. |
 | **Updates** | On | Whether to [check for updates](#updates) when the window opens. |
 
-The window also remembers the scan method, its size, and the sizes of the panels and columns.
+The window also remembers which size to measure by, the scan method, its size, and the sizes of the panels and columns.
 
 - **Where they are:** in `%APPDATA%\rust-dirstat\settings.json`, or `~/.config/rust-dirstat/settings.json` on Linux. Delete that file to start afresh. Uninstalling leaves it there.
 - **With two windows open,** the one that saves last wins. Each saves when a setting changes and when it closes.
@@ -151,6 +156,7 @@ rust-dirstat gui --compare D:\ E:\Backup # open the window comparing two locatio
 rust-dirstat scan D:\Projects            # text report
 rust-dirstat scan C:\ D:\ --top 10       # one report covering both drives
 rust-dirstat scan C:\ --depth 2 --files 20 --extensions 10 --stats
+rust-dirstat scan D:\ --by disk           # go by how much of the disk the files take up
 rust-dirstat scan D:\ --csv d.csv --json d.json --json-depth 3
 
 rust-dirstat diff D:\ E:\Backup          # compare two drives/folders (alias: compare)
@@ -181,8 +187,15 @@ In the tree:
 
 ## How sizes are counted
 
-- **Logical size.** Sizes are each file's logical size (what Explorer calls *Size*, not *Size on disk*), the same as WinDirStat's size column.
-- **Hard links** count once per link, so the MFT and walk scans give the same totals.
+- **Size** is how much is in a file: what Explorer calls *Size*.
+- **On disk** is how much of the disk it takes up. Usually that is a little more, because a disk is handed out in clusters (often 4 KB). It is less for:
+  - compressed files, also those that Windows compresses as programs (`compact /exe`);
+  - sparse files, such as many virtual disks;
+  - files kept online by OneDrive and the like, which take up nothing until they are downloaded.
+- **Comparisons** always go by the size.
+- **Hard links** count once per link in both sizes, so the MFT and walk scans give the same totals. That is why `C:\Windows` seems to take up more than it does: many of its files are in there twice.
+- **Network drives:** if the server doesn't say how much a file takes up, its size counts.
+- **Folders themselves** don't count, only the files in them.
 - **Symlinks, junctions and mount points** are listed as zero-size entries and never followed. So on Linux, a scan of `/` covers that one filesystem: not `/proc` or `/sys`, other disks or network shares. To see those, scan them too, or on their own. rust-dirstat refuses to delete a folder that something is mounted in.
 - **Names that aren't valid Unicode** (possible on Linux) are shown with `�` in place of the bad characters. Their sizes count, but they can't be opened or deleted from rust-dirstat.
 - **MFT whole-drive scans:**
@@ -218,8 +231,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test --release --test mft_admin -- --ignored --nocapture
 ```
 
-- **Fixture comparison:** builds a set of test files (hard links, alternate streams, a compressed file, a junction, Unicode names, deep nesting), then requires both scans to match exactly.
-- **System32 comparison:** scans `C:\Windows\System32` both ways and allows at most 0.1% of entries to differ. For files that Windows is writing to, which a walk sees with an old size, it asks for the size of the file itself.
+- **Fixture comparison:** builds a set of test files (hard links, alternate streams, compressed and sparse files, a junction, Unicode names, deep nesting), then requires both scans to match exactly, and to match what each file says about itself.
+- **System32 comparison:** scans `C:\Windows\System32` both ways and allows at most 0.1% of entries to differ in either size. For files that Windows is writing to, which a walk sees with old sizes, it asks for the sizes of the file itself.
 - **Whole drive:** scans the system drive, and checks that files are reported while the MFT is still being read.
 
 **Screenshots.** The README screenshots are rendered by a headless test from made-up data. To regenerate them after a UI change:
@@ -257,8 +270,9 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 
 | Path | What it does |
 |---|---|
-| `src/model.rs` | Arena tree (`Tree`, `NodeId`), 24 bytes per item plus its name: bottom-up totals, largest-first order, per-extension stats, growing a folder at a time during a scan, removing an item after a delete, emptying a folder for a rescan |
-| `src/scan/walk.rs` | Parallel `std::fs` walker (rayon), which reports each folder as soon as it has read it. It reads a local disk with at most 8 threads, because more make it slower |
+| `src/model.rs` | Arena tree (`Tree`, `NodeId`), 32 bytes per item plus its name: bottom-up totals of both sizes, largest-first order by either of them, per-extension stats, growing a folder at a time during a scan, removing an item after a delete, emptying a folder for a rescan |
+| `src/scan/folder.rs` | Lists one folder with the sizes of its files. On Windows it asks the system directly, because the standard library leaves out the size on disk |
+| `src/scan/walk.rs` | Parallel folder walker (rayon), which reports each folder as soon as it has read it. It reads a local disk with at most 8 threads, because more make it slower |
 | `src/scan/assemble.rs` | Builds the tree from what a running scan of either kind reports, placing several drives side by side, or fills one folder of a tree that is read again. The window uses it to show a scan while it runs |
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into folders while the reading goes on, and reports each item as soon as its place is known. |
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |

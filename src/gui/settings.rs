@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, DragValue, RichText};
 
-use super::{App, columns};
+use super::{App, columns, tree_view};
 use crate::scan::{self, MAX_THREADS, Method, mft};
 use crate::settings::{Layout, Settings, THEMES};
 use crate::update;
@@ -35,7 +35,12 @@ impl App {
         ctx.set_theme(*theme);
         for table in columns::TABLES {
             if let Some(widths) = layout.columns.get(table) {
-                columns::set_widths(ctx, table, widths.clone());
+                let mut widths = widths.clone();
+                if table == "tree" && widths.len() + 1 == tree_view::COLUMNS.len() {
+                    // From before there was this column. The others keep their widths.
+                    widths.insert(tree_view::ON_DISK_COLUMN, tree_view::COLUMNS[tree_view::ON_DISK_COLUMN].0);
+                }
+                columns::set_widths(ctx, table, widths);
             }
         }
     }
@@ -119,7 +124,7 @@ impl App {
                     close = true;
                 }
                 if ui.button("Restore defaults").on_hover_text("Put these settings back as they were at first").clicked() {
-                    let Settings { threads, check_for_updates, theme, method: _, layout: _ } = Settings::default();
+                    let Settings { threads, check_for_updates, theme, method: _, measure: _, layout: _ } = Settings::default();
                     (settings.threads, settings.check_for_updates, settings.theme) = (threads, check_for_updates, theme);
                 }
             });

@@ -204,8 +204,10 @@ pub fn show(ui: &mut egui::Ui, source: &Source, view: &mut View, tm: &mut Treema
             painter.text(rect.center(), Align2::CENTER_CENTER, "Rendering…", FontId::proportional(16.0), ui.visuals().weak_text_color());
         }
     }
-    if tree.node(view.zoom).size == 0 {
+    let zoomed = tree.node(view.zoom);
+    if zoomed.weight == 0 {
         let text = match source {
+            Source::Scan(_) if zoomed.size > 0 => "Nothing in here takes up space on the disk",
             Source::Scan(_) => "Nothing to show (empty)",
             Source::Diff(_) => "No differences in size here",
         };
@@ -309,10 +311,10 @@ fn tooltip_at_pointer(response: &Response, shown: &mut Option<(Vec2, RectAlign)>
 fn tooltip(ui: &mut egui::Ui, tree: &Tree, zoom: NodeId, layout: &Layout, i: usize) {
     let item = &layout.items[i];
     let n = tree.node(item.node);
-    let zoom_size = tree.node(zoom).size;
+    let of_view = percent(n.weight, tree.node(zoom).weight);
     ui.strong(n.name());
     ui.label(RichText::new(tree.path_or_name(item.node)).monospace().weak());
-    ui.label(format!("{}  ({:.2}% of view)", format_size(n.size), percent(n.size, zoom_size)));
+    ui.label(format!("{}, {} on disk  ({of_view:.2}% of view)", format_size(n.size), format_size(n.on_disk)));
     if n.is_dir() {
         ui.label(format!("{} files, {} folders", format_count(n.files), format_count(n.dirs)));
     } else if let Some(e) = tree.ext(n.ext) {

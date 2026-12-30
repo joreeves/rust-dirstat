@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use super::MftError;
 use super::chunk::{BaseRec, ChunkOut, ExtPatch, RawLink};
 use super::record::{FileRef, ROOT_RECORD};
-use crate::model::{Entry, flags};
+use crate::model::{Entry, Sizes, flags};
 use crate::scan::{Event, Feed, LISTING_CHUNK, Listing, Progress};
 
 const F_IN_USE: u8 = 1;
@@ -31,7 +31,7 @@ const BADCLUS_RECORD: u32 = 8;
 /// What is known about a record. There can be millions, so this is kept small.
 #[derive(Clone, Copy, Default)]
 struct Record {
-    size: u64,
+    sizes: Sizes,
     /// With [`F_PLACED`], the folder's key. Without it, the first of the links that wait for
     /// this folder to be placed: its number in [`MftIndex::waiting`] plus 1, or 0 for none.
     key_or_waiting: u32,
@@ -41,7 +41,7 @@ struct Record {
     missing: u8,
 }
 
-const _: () = assert!(size_of::<Record>() == 16);
+const _: () = assert!(size_of::<Record>() == 24);
 
 impl Record {
     fn is(&self, flags: u8) -> bool {
@@ -158,7 +158,8 @@ impl<'a> MftIndex<'a> {
         let Some(record) = self.records.get_mut(base.record as usize) else { return };
         record.seq = base.seq;
         record.flags = F_IN_USE | if base.is_dir { F_DIR } else { 0 } | if base.surrogate { F_SURROGATE } else { 0 };
-        record.size = base.data_size.unwrap_or(0);
+        record.sizes = base.data.unwrap_or_default();
+        record.sizes.on_disk += base.compressed.unwrap_or(0);
         record.missing = base.missing;
         if base.stream_alloc > 0 {
             *self.stream_alloc.entry(base.record).or_default() += base.stream_alloc;
@@ -184,9 +185,11 @@ impl<'a> MftIndex<'a> {
         if record.seq != patch.base.seq() {
             return;
         }
-        if let Some(size) = patch.data_size {
-            record.size = size;
+        if let Some(data) = patch.data {
+            // (What the compressed contents take up may be known already.)
+            record.sizes = Sizes { size: data.size, on_disk: record.sizes.on_disk + data.on_disk };
         }
+        record.sizes.on_disk += patch.compressed.unwrap_or(0);
         if patch.surrogate {
             record.flags |= F_SURROGATE;
         }
@@ -280,18 +283,18 @@ impl<'a> MftIndex<'a> {
     /// Adds what `link` leads to, called `name`, to what is reported next.
     fn find(&mut self, folder: u32, link: &RawLink, (name, name_flags): (String, u8)) {
         let child = &mut self.records[link.child as usize];
-        let (size, kind) = if child.is(F_SURROGATE) {
-            (0, flags::LINK)
+        let (sizes, kind) = if child.is(F_SURROGATE) {
+            (Sizes::default(), flags::LINK)
         } else if child.is(F_DIR) {
             if child.is(F_FOUND) {
                 return;
             }
             child.flags |= F_FOUND;
-            (0, flags::DIR)
+            (Sizes::default(), flags::DIR)
         } else if self.in_metadata && link.child != BADCLUS_RECORD {
-            (child.size + self.stream_alloc.get(&link.child).copied().unwrap_or(0), 0)
+            (child.sizes + self.stream_alloc.get(&link.child).copied().unwrap_or(0).into(), 0)
         } else {
-            (child.size, 0)
+            (child.sizes, 0)
         };
         if let Some(parent) = self.records.get_mut(link.parent.record() as usize)
             && parent.is(F_PLACED)
@@ -299,7 +302,7 @@ impl<'a> MftIndex<'a> {
         {
             parent.flags |= F_LISTED;
         }
-        self.found.push(Found { folder, record: link.child, entry: Entry { name, size, flags: kind | name_flags } });
+        self.found.push(Found { folder, record: link.child, entry: Entry { name, sizes, flags: kind | name_flags } });
     }
 
     /// Reports everything that has been found, a folder at a time. That gives the folders among
@@ -320,7 +323,7 @@ impl<'a> MftIndex<'a> {
                         flags::DIR => subdirs.push(record),
                         _ => {}
                     }
-                    bytes += entry.size;
+                    bytes += entry.sizes.size;
                     entries.push(entry);
                 }
                 dirs += subdirs.len() as u64;
@@ -345,7 +348,7 @@ impl<'a> MftIndex<'a> {
     /// Reports a group in the top folder that holds what `links` lead to.
     fn list_group(&mut self, name: &str, group_flags: u8, links: Vec<RawLink>) {
         let key = self.feed.reserve_keys(1);
-        let entry = Entry { name: name.into(), size: 0, flags: flags::DIR | group_flags };
+        let entry = Entry { name: name.into(), sizes: Sizes::default(), flags: flags::DIR | group_flags };
         self.feed.send(Event::Listing(Listing { dir: self.target_key, first_subdir: key, unreadable: false, entries: vec![entry] }));
         for link in links {
             self.find(key, &link, self.kept_name(&link));
@@ -567,6 +570,9 @@ mod tests {
         };
         expect("<NTFS metadata>/$MFT", 40960);
         expect("<NTFS metadata>/$Secure", 4096); // named $SDS stream counted on disk for metafiles
+        let on_disk = |name: &str| t.preorder(t.root(), None).map(|(id, _)| t.node(id)).find(|n| n.name() == name).unwrap().on_disk;
+        // What is in the record itself takes up a multiple of 8 bytes.
+        assert_eq!((on_disk("$MFT"), on_disk("$Secure"), on_disk("a.txt")), (40960, 4096, 16));
         expect("Users/a.txt", 10);
         expect("Users/Other/a-link.txt", 10); // hard links count once per link
         expect("Users/big.bin", 100000); // size from extension record, stale extension ignored
@@ -682,6 +688,21 @@ mod tests {
                     rb.file_name(parent, parent_seq, 1, &name, 0x400, 0xA000_000C);
                     records.push(rb);
                 }
+                6 if !is_dir(n) && !is_dir(n + 1) => {
+                    // Compressed as a program is, with its contents in the next record. What is
+                    // left of its own stream can be there too.
+                    const STREAM: &str = "WofCompressedData";
+                    let elsewhere = FileRef::new(u64::from(n) + 1, 1);
+                    let mut ext = RecordBuilder::new(RS, n + 1, 1);
+                    ext.base(here).non_resident_data(STREAM, 0, 9, 40960, 40000, 40000, None, &[0x11, 10, 0x10, 0]);
+                    let data_at = if rnd(2) == 0 { here } else { elsewhere };
+                    rb.attribute_list_with_names(&[(ATTR_DATA, "", 0, data_at), (ATTR_DATA, STREAM, 0, elsewhere)]);
+                    rb.file_name(parent, parent_seq, 1, &name, 0, 0);
+                    let with_data = if data_at == here { &mut rb } else { &mut ext };
+                    with_data.non_resident_data("", 0, 24, 102_400, 100_000, 100_000, Some(0), &[0x01, 25, 0]);
+                    records.extend([rb, ext]);
+                    n += 1;
+                }
                 _ if is_dir(n) => records.push(dir(n, 1, parent, parent_seq, &name)),
                 _ => records.push(file(n, 1, parent, parent_seq, &name, rnd(300) as usize)),
             }
@@ -701,9 +722,9 @@ mod tests {
         };
         let everything = |t: &Tree| -> Vec<String> {
             let nodes = t.preorder(t.root(), None).map(|(id, depth)| (depth, t.node(id)));
-            nodes.map(|(depth, n)| format!("{depth} {} {} {} {} {:#x}", n.name(), n.size, n.files, n.dirs, n.flags)).collect()
+            nodes.map(|(depth, n)| format!("{depth} {} {:?} {} {} {:#x}", n.name(), n.sizes(), n.files, n.dirs, n.flags)).collect()
         };
-        let mut items = 0;
+        let (mut items, mut compressed) = (0, 0);
         for round in 0..200 {
             let count = 40 + rnd(400);
             let records = random_mft(count, &mut rnd);
@@ -713,6 +734,13 @@ mod tests {
                 let in_order = tree_of(count.into(), &whole, target);
                 let expected = in_order.as_ref().map(everything).map_err(|e| e.to_string());
                 items += expected.as_ref().map_or(0, Vec::len);
+                if let Ok(tree) = &in_order {
+                    let nodes = tree.preorder(tree.root(), None).map(|(id, _)| tree.node(id));
+                    for file in nodes.filter(|n| n.is_file() && n.size == 100_000) {
+                        assert_eq!(file.on_disk, 40960, "round {round}: {}", file.name());
+                        compressed += 1;
+                    }
+                }
                 for _ in 0..3 {
                     let mut pieces = chunks(count.into(), (1 + rnd(30)).into(), &records);
                     for i in (1..pieces.len()).rev() {
@@ -723,7 +751,7 @@ mod tests {
                 }
             }
         }
-        assert!(items > 10_000, "only {items} items were compared");
+        assert!(items > 10_000 && compressed > 100, "only {items} items were compared, {compressed} of them compressed");
     }
 
     #[test]

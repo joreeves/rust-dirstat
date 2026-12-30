@@ -14,12 +14,12 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use dirstat::model::Tree;
+use dirstat::model::{Sizes, Tree};
 use dirstat::platform;
 use dirstat::scan::{self, Method, Progress};
 
-/// relative path -> (is_dir, is_link, size)
-fn listing(tree: &Tree) -> BTreeMap<String, (bool, bool, u64)> {
+/// relative path -> (is_dir, is_link, sizes)
+fn listing(tree: &Tree) -> BTreeMap<String, (bool, bool, Sizes)> {
     let mut out = BTreeMap::new();
     let mut paths: Vec<String> = Vec::new();
     for (id, depth) in tree.preorder(tree.root(), None) {
@@ -31,7 +31,7 @@ fn listing(tree: &Tree) -> BTreeMap<String, (bool, bool, u64)> {
             Some(p) => format!("{p}\\{}", n.name()),
         };
         if depth > 0 {
-            out.insert(path.clone(), (n.is_dir(), n.is_link(), n.size));
+            out.insert(path.clone(), (n.is_dir(), n.is_link(), n.sizes()));
         }
         paths.push(path);
     }
@@ -95,6 +95,17 @@ fn fixture() -> (PathBuf, tempfile::TempDir) {
     }
     write(&root.join("compressed").join("zeros.bin"), 1024 * 1024);
     let _ = std::process::Command::new("compact").args(["/c", "/q"]).arg(root.join("compressed").join("zeros.bin")).output();
+    // Compressed the way programs are, once small enough to fit in the file's record.
+    let (big, small) = (root.join("compressed").join("program.exe"), root.join("compressed").join("small.exe"));
+    fs::write(&big, "the same few words over and over. ".repeat(100_000)).unwrap();
+    fs::write(&small, "the same few words over and over. ".repeat(200)).unwrap();
+    let done = std::process::Command::new("compact").args(["/c", "/q", "/exe:lzx"]).args([&big, &small]).output().unwrap();
+    assert!(done.status.success());
+    let sparse = root.join("sparse.bin");
+    write(&sparse, 100_000);
+    let done = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&sparse).output().unwrap();
+    assert!(done.status.success());
+    fs::OpenOptions::new().write(true).open(&sparse).unwrap().set_len(50_000_000).unwrap();
     let _ = std::process::Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(root.join("junction"))
@@ -123,11 +134,17 @@ fn mft_matches_walk_on_fixture() {
     assert!(only_walk.is_empty(), "only in walk: {only_walk:?}");
     assert!(differ.is_empty(), "different: {differ:?}");
     assert_eq!(a.keys().filter(|k| k.starts_with("links\\")).count(), 101);
-    // Every file size agrees with the (non-stale) metadata of an opened file.
-    for (rel, (is_dir, is_link, size)) in &a {
+    // Both sizes of every file agree with what the file itself says, which is never out of date.
+    for (rel, (is_dir, is_link, sizes)) in &a {
         if !is_dir && !is_link {
-            assert_eq!(*size, fs::metadata(root.join(rel)).unwrap().len(), "{rel}");
+            let path = root.join(rel);
+            let own = Sizes { size: fs::metadata(&path).unwrap().len(), on_disk: platform::size_on_disk(&path).unwrap() };
+            assert_eq!(*sizes, own, "{rel}");
         }
+    }
+    for (name, less) in [("compressed\\zeros.bin", 2), ("compressed\\program.exe", 2), ("compressed\\small.exe", 1), ("sparse.bin", 10)] {
+        let (_, _, sizes) = a[name];
+        assert!(sizes.on_disk > 0 && sizes.on_disk < sizes.size / less, "{name}: {sizes:?}");
     }
     println!("fixture: {} entries match; MFT {:?} vs walk {:?}", a.len(), mft.info.elapsed, walk.info.elapsed);
 }
@@ -143,15 +160,20 @@ fn mft_matches_walk_on_system32() {
     let walk = scan::scan(&target, Method::Walk, &Progress::new()).expect("walk scan");
     let (a, b) = (listing(&mft), listing(&walk));
     let common: Vec<_> = b.keys().filter(|k| a.contains_key(*k)).collect();
-    // Windows is writing to some of these files. The walk gets an old size for those, so where
+    // Windows is writing to some of these files. The walk gets old sizes for those, so where
     // the two disagree the file itself is asked. (And not the folders, which only add up files.)
     let wrong = |k: &str| {
-        let ((is_dir, is_link, size), walked) = (a[k], b[k]);
+        let ((is_dir, is_link, sizes), walked) = (a[k], b[k]);
         let same_kind = (is_dir, is_link) == (walked.0, walked.1);
-        !(same_kind && (is_dir || size == walked.2 || fs::metadata(target.join(k)).is_ok_and(|m| m.len() == size)))
+        let path = target.join(k);
+        let right = |size: u64, walked: u64, own: Option<u64>| size == walked || own == Some(size);
+        !(same_kind
+            && (is_dir
+                || right(sizes.size, walked.2.size, fs::metadata(&path).ok().map(|m| m.len()))
+                    && right(sizes.on_disk, walked.2.on_disk, platform::size_on_disk(&path))))
     };
     let mut differ: Vec<_> = common.iter().filter(|k| wrong(k)).map(|k| (k.as_str(), a[*k], b[*k])).collect();
-    differ.sort_by_key(|(_, x, y)| std::cmp::Reverse(x.2.abs_diff(y.2)));
+    differ.sort_by_key(|(_, x, y)| std::cmp::Reverse(x.2.size.abs_diff(y.2.size).max(x.2.on_disk.abs_diff(y.2.on_disk))));
     println!(
         "System32: MFT {} entries in {:?}, walk {} entries in {:?} ({} unreadable), {} common, {} differ",
         a.len(),

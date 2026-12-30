@@ -106,7 +106,8 @@ impl App {
         self.discard();
         self.confirm_delete = None;
         self.epoch += 1;
-        let (tree, assembly) = Assembly::new(&paths);
+        let (mut tree, assembly) = Assembly::new(&paths);
+        tree.set_measure(self.store.settings.measure);
         let mut view = View::new(&tree);
         view.scanning = true;
         self.loaded = Some(Loaded { tree: Arc::new(tree), view, targets: paths.clone() });

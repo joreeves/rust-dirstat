@@ -4,6 +4,7 @@
 //! while it runs, for a caller that shows the tree as it grows (see [`Assembly`]).
 
 mod assemble;
+pub mod folder;
 pub mod mft;
 pub mod walk;
 
@@ -264,7 +265,7 @@ mod tests {
         let report = |feed: &Feed| {
             let dir = feed.root(0, &paths[0]);
             for i in 0..LISTINGS {
-                let entries = vec![Entry { name: format!("{i}.bin"), size: 1, flags: 0 }];
+                let entries = vec![Entry { name: format!("{i}.bin"), sizes: 1.into(), flags: 0 }];
                 feed.send(Event::Listing(Listing { dir, first_subdir: 0, unreadable: false, entries }));
             }
             Ok::<(), Cancelled>(())

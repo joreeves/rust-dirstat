@@ -6,13 +6,23 @@ use super::fixup::apply_fixups;
 use super::le::u32_at;
 use super::record::{
     ATTR_ATTRIBUTE_LIST, ATTR_DATA, ATTR_FILE_NAME, ATTR_REPARSE_POINT, AttrBody, AttrIter, FileRef,
-    NAMESPACE_DOS, REPARSE_TAG_NAME_SURROGATE, RecordHeader, parse_attribute_list, parse_file_name, parse_header,
+    NAMESPACE_DOS, NonResident, REPARSE_TAG_NAME_SURROGATE, RecordHeader, parse_attribute_list, parse_file_name,
+    parse_header,
 };
+use crate::model::Sizes;
+
+/// The stream that has the contents of a file compressed with `compact /exe`, as UTF-16LE. Its
+/// unnamed stream then takes up nothing.
+const COMPRESSED_STREAM: &[u8] = b"W\0o\0f\0C\0o\0m\0p\0r\0e\0s\0s\0e\0d\0D\0a\0t\0a\0";
 
 /// [`BaseRec::missing`]: the size of the file.
 pub const SIZE: u8 = 1;
 /// [`BaseRec::missing`]: the reparse point, so whether this is a link.
 pub const REPARSE_POINT: u8 = 2;
+/// [`BaseRec::missing`]: what the file takes up while it is compressed with `compact /exe`.
+pub const COMPRESSED: u8 = 4;
+/// All of these.
+const ANYTHING: u8 = SIZE | REPARSE_POINT | COMPRESSED;
 
 /// Facts about an in-use base record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,12 +32,14 @@ pub struct BaseRec {
     pub is_dir: bool,
     /// Symlink / junction / mount point.
     pub surrogate: bool,
-    /// Logical size of the unnamed `$DATA` stream, if its first piece lives in this record.
-    pub data_size: Option<u64>,
+    /// The sizes of the unnamed `$DATA` stream, if its first piece lives in this record.
+    pub data: Option<Sizes>,
+    /// On-disk bytes of the stream with the compressed contents, if the file has one here.
+    pub compressed: Option<u64>,
     /// On-disk bytes of named `$DATA` streams found in this record (used for NTFS metafiles).
     pub stream_alloc: u64,
     /// What is in an extension record instead, going by the `$ATTRIBUTE_LIST`: a combination of
-    /// [`SIZE`] and [`REPARSE_POINT`].
+    /// [`SIZE`], [`REPARSE_POINT`] and [`COMPRESSED`].
     pub missing: u8,
 }
 
@@ -35,7 +47,8 @@ pub struct BaseRec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtPatch {
     pub base: FileRef,
-    pub data_size: Option<u64>,
+    pub data: Option<Sizes>,
+    pub compressed: Option<u64>,
     pub stream_alloc: u64,
     pub surrogate: bool,
     /// What of [`BaseRec::missing`] is in this record.
@@ -89,7 +102,8 @@ pub fn parse_chunk(buf: &mut [u8], first_record: u64, record_size: usize) -> Chu
 
 #[derive(Default)]
 struct Summary {
-    data_size: Option<u64>,
+    data: Option<Sizes>,
+    compressed: Option<u64>,
     stream_alloc: u64,
     /// This is a link, going by its name.
     named_surrogate: bool,
@@ -129,17 +143,21 @@ fn parse_record(rec: &mut [u8], recno: u64, out: &mut ChunkOut) -> Result<(), Pa
             seq: header.seq,
             is_dir: header.is_dir(),
             surrogate: s.named_surrogate || s.reparse_surrogate == Some(true),
-            data_size: s.data_size,
+            data: s.data,
+            compressed: s.compressed,
             stream_alloc: s.stream_alloc,
             missing: s.missing,
         });
     } else {
         out.patches.push(ExtPatch {
             base: header.base,
-            data_size: s.data_size,
+            data: s.data,
+            compressed: s.compressed,
             stream_alloc: s.stream_alloc,
             surrogate: s.reparse_surrogate == Some(true),
-            brings: if s.data_size.is_some() { SIZE } else { 0 } | if s.reparse_surrogate.is_some() { REPARSE_POINT } else { 0 },
+            brings: if s.data.is_some() { SIZE } else { 0 }
+                | if s.reparse_surrogate.is_some() { REPARSE_POINT } else { 0 }
+                | if s.compressed.is_some() { COMPRESSED } else { 0 },
         });
     }
     Ok(())
@@ -183,16 +201,25 @@ fn scan_attributes(
                     name_len: (out.names.len() - start) as u32,
                 });
             }
-            (ATTR_DATA, AttrBody::Resident { value }) if attr.name.is_empty() => {
-                s.data_size = Some(value.len() as u64);
-            }
-            (ATTR_DATA, AttrBody::NonResident(nr)) if nr.lowest_vcn == 0 => {
-                if attr.name.is_empty() {
-                    s.data_size = Some(nr.size);
-                } else {
-                    s.stream_alloc += nr.on_disk();
+            (ATTR_DATA, AttrBody::Resident { value }) => {
+                // It is in the record itself, so it doesn't take up any room besides. What Windows says
+                // it takes up is the next multiple of 8 bytes, or of 4 KB if it is compressed.
+                let rounded = |to: usize| value.len().next_multiple_of(to) as u64;
+                match attr.name {
+                    [] => s.data = Some(Sizes { size: value.len() as u64, on_disk: rounded(8) }),
+                    COMPRESSED_STREAM => s.compressed = Some(rounded(4096)),
+                    _ => {}
                 }
             }
+            (ATTR_DATA, AttrBody::NonResident(nr @ NonResident { lowest_vcn: 0, .. })) => match attr.name {
+                [] => s.data = Some(Sizes { size: nr.size, on_disk: nr.on_disk() }),
+                name => {
+                    s.stream_alloc += nr.on_disk();
+                    if name == COMPRESSED_STREAM {
+                        s.compressed = Some(nr.on_disk());
+                    }
+                }
+            },
             (ATTR_REPARSE_POINT, body) => {
                 let surrogate = match body {
                     AttrBody::Resident { value } => u32_at(value, 0).is_some_and(|tag| tag & REPARSE_TAG_NAME_SURROGATE != 0),
@@ -204,7 +231,7 @@ fn scan_attributes(
                 s.missing = match body {
                     AttrBody::Resident { value } => in_other_records(value, recno),
                     // The list itself is somewhere else on the disk, so it could be anything.
-                    AttrBody::NonResident(_) => SIZE | REPARSE_POINT,
+                    AttrBody::NonResident(_) => ANYTHING,
                 };
             }
             _ => {}
@@ -216,12 +243,13 @@ fn scan_attributes(
 /// Which of the facts in [`BaseRec::missing`] record `recno` doesn't hold itself, according to
 /// its `$ATTRIBUTE_LIST`.
 fn in_other_records(list: &[u8], recno: u64) -> u8 {
-    let Ok(entries) = parse_attribute_list(list) else { return SIZE | REPARSE_POINT };
+    let Ok(entries) = parse_attribute_list(list) else { return ANYTHING };
     let elsewhere = entries.iter().filter(|e| e.frn.record() != recno);
     elsewhere.fold(0, |missing, e| {
         missing
             | match e.type_code {
                 ATTR_DATA if e.name.is_empty() && e.lowest_vcn == 0 => SIZE,
+                ATTR_DATA if e.name == COMPRESSED_STREAM && e.lowest_vcn == 0 => COMPRESSED,
                 ATTR_REPARSE_POINT => REPARSE_POINT,
                 _ => 0,
             }
@@ -248,7 +276,7 @@ mod tests {
         let mut buf = rb.build();
         let out = parse_chunk(&mut buf, 30, 1024);
         assert_eq!(out.bad, 0);
-        assert_eq!(out.bases, vec![BaseRec { record: 30, seq: 4, is_dir: false, surrogate: false, data_size: Some(300), stream_alloc: 0, missing: 0 }]);
+        assert_eq!(out.bases, vec![BaseRec { record: 30, seq: 4, is_dir: false, surrogate: false, data: Some(Sizes { size: 300, on_disk: 304 }), compressed: None, stream_alloc: 0, missing: 0 }]);
         assert_eq!(names(&out), ["Long File Name.txt"]);
         assert_eq!(out.links[0].parent, FileRef::new(5, 5));
     }
@@ -283,7 +311,7 @@ mod tests {
             .non_resident_data("", 4, 7, 0, 0, 0, None, &runs);
         let mut buf = rb.build();
         let out = parse_chunk(&mut buf, 33, 1024);
-        assert_eq!(out.bases[0].data_size, Some(15000));
+        assert_eq!(out.bases[0].data, Some(Sizes { size: 15000, on_disk: 16384 }));
         assert_eq!(out.bases[0].stream_alloc, 4096);
     }
 
@@ -303,7 +331,7 @@ mod tests {
         let mut buf = rb.build();
         let out = parse_chunk(&mut buf, 60, 1024);
         assert!(out.bases.is_empty());
-        assert_eq!(out.patches, vec![ExtPatch { base: FileRef::new(33, 1), data_size: Some(8000), stream_alloc: 0, surrogate: false, brings: SIZE }]);
+        assert_eq!(out.patches, vec![ExtPatch { base: FileRef::new(33, 1), data: Some(Sizes { size: 8000, on_disk: 8192 }), compressed: None, stream_alloc: 0, surrogate: false, brings: SIZE }]);
         assert_eq!(out.links[0].child, 33);
         assert_eq!(out.links[0].child_seq, Some(1));
     }
@@ -327,6 +355,37 @@ mod tests {
             let patch = parse_chunk(&mut rb.build(), 60, 1024).patches[0];
             assert_eq!((patch.brings, patch.surrogate), (REPARSE_POINT, surrogate));
         }
+    }
+
+    /// `compact /exe` moves the contents of a file to another stream, compressed. What is left is
+    /// a sparse stream that takes up nothing.
+    #[test]
+    fn a_file_compressed_as_a_program_takes_up_its_other_stream() {
+        let (here, there) = (FileRef::new(33, 1), FileRef::new(60, 9));
+        let runs = [0x11, 4, 0x10, 0];
+        let mut rb = RecordBuilder::new(1024, 33, 1);
+        rb.flags(RECORD_IN_USE).file_name(5, 5, 1, "app.exe", 0, 0).non_resident_data("", 0, 15, 65536, 60000, 60000, Some(0), &runs);
+        let mut whole = rb.build();
+        rb.non_resident_data("WofCompressedData", 0, 3, 16384, 15000, 15000, None, &runs);
+        let base = parse_chunk(&mut rb.build(), 33, 1024).bases[0];
+        assert_eq!((base.data, base.compressed), (Some(Sizes { size: 60000, on_disk: 0 }), Some(16384)));
+        assert_eq!(parse_chunk(&mut whole, 33, 1024).bases[0].compressed, None);
+
+        // A small one is in the record itself.
+        let mut rb = RecordBuilder::new(1024, 33, 1);
+        rb.flags(RECORD_IN_USE).resident_data("WofCompressedData", &[1; 100]).resident_data("other", &[1; 50]);
+        assert_eq!(parse_chunk(&mut rb.build(), 33, 1024).bases[0].compressed, Some(4096));
+
+        // Or it is in another record, which the first one says.
+        let mut rb = RecordBuilder::new(1024, 33, 1);
+        let name: Vec<u8> = "WofCompressedData".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(name, COMPRESSED_STREAM);
+        rb.flags(RECORD_IN_USE).attribute_list_with_names(&[(ATTR_DATA, "WofCompressedData", 0, there), (ATTR_DATA, "x", 0, there), (ATTR_DATA, "", 0, here)]);
+        assert_eq!(parse_chunk(&mut rb.build(), 33, 1024).bases[0].missing, COMPRESSED);
+        let mut rb = RecordBuilder::new(1024, 60, 9);
+        rb.flags(RECORD_IN_USE).base(here).non_resident_data("WofCompressedData", 0, 3, 16384, 15000, 15000, None, &runs);
+        let patch = parse_chunk(&mut rb.build(), 60, 1024).patches[0];
+        assert_eq!((patch.data, patch.compressed, patch.brings), (None, Some(16384), COMPRESSED));
     }
 
     #[test]

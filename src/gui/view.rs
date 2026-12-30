@@ -104,7 +104,7 @@ pub(super) fn apply_view_action(tree: &Tree, view: &mut View, action: Action) {
         }
         Action::Zoom(id) => {
             let target = if tree.node(id).is_dir() { Some(id) } else { tree.node(id).parent };
-            if let Some(t) = target.filter(|&t| tree.node(t).size > 0) {
+            if let Some(t) = target.filter(|&t| tree.node(t).weight > 0) {
                 view.zoom = t;
             }
         }

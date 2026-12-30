@@ -7,8 +7,13 @@ use eframe::egui::{self, Align, Button, Layout, RichText, TextStyle, TextWrapMod
 use super::actions::{Action, ExportFormat};
 use super::{App, ERROR_COLOR, WARNING_COLOR};
 use crate::diff::Side;
+use crate::model::Measure;
 use crate::scan::{Method, mft};
-use crate::util::{format_count, format_size};
+use crate::util::{format_count, format_size, format_sizes};
+
+/// The least width of the lists in the toolbar. They take more if what is chosen needs it. Everything
+/// has to fit in one row in a window of the size it has at first.
+const COMBO_WIDTH: f32 = 50.0;
 
 impl App {
     pub(super) fn toolbar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -84,13 +89,28 @@ impl App {
             if ui.button("⚙ Settings").clicked() {
                 actions.push(Action::OpenSettings);
             }
+            ui.separator();
+            ui.label("Measure by:");
+            // (A comparison always goes by the size: that's how it tells whether files differ.)
+            ui.add_enabled_ui(self.compared.is_none(), |ui| {
+                let measure = self.store.settings.measure;
+                egui::ComboBox::from_id_salt("measure").width(COMBO_WIDTH).selected_text(measure.label()).show_ui(ui, |ui| {
+                    for (m, hint) in [
+                        (Measure::Size, "How much is in the files"),
+                        (Measure::Disk, "How much of the disk the files take up"),
+                    ] {
+                        if ui.selectable_label(measure == m, m.label()).on_hover_text(hint).clicked() {
+                            actions.push(Action::MeasureBy(m));
+                        }
+                    }
+                });
+            });
             if !mft::SUPPORTED {
                 return; // Only one way to scan.
             }
-            ui.separator();
-            ui.label("Scan method:");
+            ui.label("Scan with:");
             ui.add_enabled_ui(idle, |ui| {
-                egui::ComboBox::from_id_salt("method").selected_text(self.method.to_string()).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("method").width(COMBO_WIDTH).selected_text(self.method.to_string()).show_ui(ui, |ui| {
                     for (m, hint) in [
                         (Method::Auto, "MFT when possible, otherwise folder walk"),
                         (Method::Mft, "Read the NTFS Master File Table (administrator)"),
@@ -143,7 +163,7 @@ impl App {
         if let Some(l) = &self.loaded {
             let t = &l.tree;
             let root = t.node(t.root());
-            let totals = format!("{}  •  {} files  •  {} folders", format_size(root.size), format_count(root.files), format_count(root.dirs));
+            let totals = format!("{}  •  {} files  •  {} folders", format_sizes(root.sizes()), format_count(root.files), format_count(root.dirs));
             if l.view.scanning {
                 ui.label(format!("{totals}  •  so far"));
             } else {
@@ -153,7 +173,8 @@ impl App {
             if let Some(sel) = l.view.selected.filter(|&s| t.is_reachable(s)) {
                 ui.separator();
                 let n = t.node(sel);
-                path_label(ui, t.path_or_name(sel), format!("({})", format_size(n.size)));
+                let which = if t.measure() == Measure::Disk { " on disk" } else { "" };
+                path_label(ui, t.path_or_name(sel), format!("({}{which})", format_size(n.weight)));
             }
         } else if let Some(c) = &self.compared {
             let d = &c.diff;

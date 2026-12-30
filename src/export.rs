@@ -32,7 +32,7 @@ fn join(parent: &str, name: &str) -> String {
 /// Synthetic grouping nodes do not add a path component; `<Orphaned>` does.
 pub fn write_csv<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>, out: W) -> anyhow::Result<()> {
     let mut w = csv::Writer::from_writer(out);
-    w.write_record(["path", "type", "size_bytes", "files", "folders", "extension", "depth"])?;
+    w.write_record(["path", "type", "size_bytes", "files", "folders", "extension", "depth", "on_disk_bytes"])?;
     // A multi-drive tree's virtual root has no path; its children ("C:\", "D:\") are absolute.
     let virtual_root = from == tree.root() && tree.path_of(from).is_none();
     let base = tree.path_or_name(from);
@@ -55,6 +55,7 @@ pub fn write_csv<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>, 
             &folders,
             extension(tree, id),
             &depth.to_string(),
+            &n.on_disk.to_string(),
         ])?;
         paths.push(path);
     }
@@ -122,6 +123,7 @@ pub fn write_json<W: Write>(tree: &Tree, from: NodeId, max_depth: Option<usize>,
         json_field(&mut out, "{", "name", n.name())?;
         json_field(&mut out, ",", "type", kind(tree, id))?;
         json_field(&mut out, ",", "size", &n.size)?;
+        json_field(&mut out, ",", "on_disk", &n.on_disk)?;
         if n.is_dir() {
             json_field(&mut out, ",", "files", &n.files)?;
             json_field(&mut out, ",", "folders", &n.dirs)?;
@@ -182,11 +184,11 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         let sep = MAIN_SEPARATOR;
         let expected = format!(
-            "path,type,size_bytes,files,folders,extension,depth\n\
-             C:\\data,dir,27,2,1,,0\n\
-             C:\\data{sep}sub,dir,20,1,0,,1\n\
-             C:\\data{sep}sub{sep}a.bin,file,20,,,bin,2\n\
-             \"C:\\data{sep}b, with comma.TXT\",file,7,,,txt,1\n"
+            "path,type,size_bytes,files,folders,extension,depth,on_disk_bytes\n\
+             C:\\data,dir,27,2,1,,0,27\n\
+             C:\\data{sep}sub,dir,20,1,0,,1,20\n\
+             C:\\data{sep}sub{sep}a.bin,file,20,,,bin,2,20\n\
+             \"C:\\data{sep}b, with comma.TXT\",file,7,,,txt,1,7\n"
         );
         assert_eq!(text, expected);
         let mut shallow = Vec::new();
@@ -197,7 +199,7 @@ mod tests {
     #[test]
     fn csv_paths_for_multi_drive_tree() {
         use crate::model::{Entry, NodeId};
-        let entry = |n: &str, size: u64, flags: u8| Entry { name: n.into(), size, flags };
+        let entry = |n: &str, size: u64, flags: u8| Entry { name: n.into(), sizes: size.into(), flags };
         let mut t = Tree::virtual_root("C:\\ + D:\\");
         let c = t.add_listing(t.root(), false, [entry("C:\\", 0, flags::DIR), entry("D:\\", 0, flags::DIR)]);
         t.add_listing(c, false, [entry("a.txt", 5, 0)]);
@@ -270,12 +272,12 @@ mod tests {
             write_json(&t, t.root(), depth, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         };
-        let head = r#"{"root":"/data","method":"","note":null,"elapsed_ms":0,"tree":{"name":"/data","type":"dir","size":12,"files":2,"folders":3"#;
-        let a = r#"{"name":"a","type":"dir","size":12,"files":2,"folders":1"#;
-        let b = r#"{"name":"b","type":"dir","size":7,"files":1,"folders":0"#;
-        let q = r#"{"name":"\"q\".TXT","type":"file","size":7,"extension":"txt"}"#;
-        let c = r#"{"name":"c","type":"file","size":5,"extension":""}"#;
-        let rest = r#"{"name":"link","type":"link","size":0},{"name":"no","type":"dir","size":0,"files":0,"folders":0,"unreadable":true}"#;
+        let head = r#"{"root":"/data","method":"","note":null,"elapsed_ms":0,"tree":{"name":"/data","type":"dir","size":12,"on_disk":12,"files":2,"folders":3"#;
+        let a = r#"{"name":"a","type":"dir","size":12,"on_disk":12,"files":2,"folders":1"#;
+        let b = r#"{"name":"b","type":"dir","size":7,"on_disk":7,"files":1,"folders":0"#;
+        let q = r#"{"name":"\"q\".TXT","type":"file","size":7,"on_disk":7,"extension":"txt"}"#;
+        let c = r#"{"name":"c","type":"file","size":5,"on_disk":5,"extension":""}"#;
+        let rest = r#"{"name":"link","type":"link","size":0,"on_disk":0},{"name":"no","type":"dir","size":0,"on_disk":0,"files":0,"folders":0,"unreadable":true}"#;
         assert_eq!(json(None), format!(r#"{head},"children":[{a},"children":[{b},"children":[{q}]}},{c}]}},{rest}]}}}}"#));
         assert_eq!(json(Some(1)), format!(r#"{head},"children":[{a}}},{rest}]}}}}"#));
         assert_eq!(json(Some(0)), format!("{head}}}}}"));

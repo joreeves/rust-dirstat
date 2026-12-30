@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::model::flags;
+use crate::model::{Sizes, flags};
 
 use super::*;
 
@@ -52,7 +52,14 @@ impl Demo {
     }
 
     fn file(&mut self, parent: NodeId, name: &str, size: u64) {
-        self.tree.add_child(parent, name, size, 0);
+        let on_disk = match &*crate::model::extension_of(name) {
+            // The virtual disks are sparse: the unused part of them takes up nothing.
+            "vhdx" => size / 5 * 2,
+            // And some of the big photos are only kept online.
+            "cr3" if self.serial.is_multiple_of(3) => 0,
+            _ => size,
+        };
+        self.tree.add_child(parent, name, Sizes { size, on_disk: on_disk.next_multiple_of(4 * KB) }, 0);
     }
 
     /// `count` files named `{prefix}{serial}.{ext}` with sizes drawn from `sizes`.
@@ -295,7 +302,7 @@ fn play_demo_scan(h: &mut Harness<'_, App>) -> mpsc::Sender<ScanMessage> {
             } else {
                 size_so_far += n.size;
             }
-            entries.push(crate::model::Entry { name: n.name().to_string(), size: n.size, flags: n.flags });
+            entries.push(crate::model::Entry { name: n.name().to_string(), sizes: n.sizes(), flags: n.flags });
         }
         send(scan::Event::Listing(scan::Listing { dir: key, first_subdir, unreadable: false, entries }));
     }

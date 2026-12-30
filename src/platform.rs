@@ -35,6 +35,8 @@ mod imp {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
+    use crate::scan::folder::Item;
+
     #[cfg(target_os = "linux")]
     pub use super::linux::{drives, is_elevated, is_on_network, mount_points};
     #[cfg(not(target_os = "linux"))]
@@ -44,6 +46,9 @@ mod imp {
         None
     }
     pub fn file_id(_path: &Path) -> Option<(u32, u64)> {
+        None
+    }
+    pub fn read_folder(_path: &Path, _on_network: bool, _each: &mut dyn FnMut(Item)) -> Option<bool> {
         None
     }
     pub fn install_dirs(_app: &str) -> Vec<PathBuf> {
@@ -90,8 +95,11 @@ mod imp {
 
 pub use imp::{
     detach_console_if_owned, drives, file_id, filesystem_name, install_dirs, is_elevated, is_on_network, mount_points,
-    open_path, relaunch_elevated,
+    open_path, read_folder, relaunch_elevated,
 };
+
+#[cfg(windows)]
+pub use imp::size_on_disk;
 
 /// Starts `command` and leaves it running, without handing it this process's standard input,
 /// output or error. For programs that have a window of their own (Explorer, the installer):

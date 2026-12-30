@@ -35,7 +35,7 @@ mod tests {
     fn the_largest_types_get_the_palette() {
         // 13 types, found from the smallest to the largest.
         let mut t = Tree::new("X:\\");
-        t.add_listing(t.root(), false, (1..=13).map(|i| Entry { name: format!("f.x{i}"), size: i, flags: 0 }));
+        t.add_listing(t.root(), false, (1..=13).map(|i| Entry { name: format!("f.x{i}"), sizes: i.into(), flags: 0 }));
         t.settle();
         t.sort_exts();
         let exts: Vec<u32> = t.exts_by_size().map(|(ext, _)| ext).collect();

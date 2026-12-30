@@ -13,6 +13,7 @@ use clap::ValueEnum;
 use eframe::egui::ThemePreference;
 use serde_json::{Value, json};
 
+use crate::model::Measure;
 use crate::scan::{MAX_THREADS, Method};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +24,8 @@ pub struct Settings {
     pub check_for_updates: bool,
     pub theme: ThemePreference,
     pub method: Method,
+    /// Which size of the files the window goes by.
+    pub measure: Measure,
     pub layout: Layout,
 }
 
@@ -49,6 +52,7 @@ impl Default for Settings {
             check_for_updates: true,
             theme: ThemePreference::System,
             method: Method::Auto,
+            measure: Measure::Size,
             layout: Layout::default(),
         }
     }
@@ -73,6 +77,7 @@ impl Settings {
             check_for_updates: json["check_for_updates"].as_bool().unwrap_or(default.check_for_updates),
             theme: json["theme"].as_str().and_then(|name| THEMES.into_iter().find(|t| t.name() == name)).unwrap_or(default.theme),
             method: json["method"].as_str().and_then(|name| Method::from_str(name, true).ok()).unwrap_or(default.method),
+            measure: json["measure"].as_str().and_then(|name| Measure::from_str(name, true).ok()).unwrap_or(default.measure),
             layout: Layout {
                 window: points(&window["width"]).zip(points(&window["height"])).map(<[f32; 2]>::from),
                 maximized: window["maximized"].as_bool().unwrap_or(false),
@@ -94,6 +99,7 @@ impl Settings {
             "check_for_updates": self.check_for_updates,
             "theme": self.theme.name(),
             "method": self.method.to_string().to_lowercase(),
+            "measure": self.measure.to_possible_value().map(|value| value.get_name().to_owned()),
             "window": {
                 "width": layout.window.map(|[width, _]| points(width)),
                 "height": layout.window.map(|[_, height]| points(height)),
@@ -183,6 +189,7 @@ mod tests {
             check_for_updates: false,
             theme: ThemePreference::Light,
             method: Method::Walk,
+            measure: Measure::Disk,
             layout: Layout {
                 window: Some([1000.0, 700.0]),
                 maximized: true,
