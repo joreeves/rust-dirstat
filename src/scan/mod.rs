@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 pub use self::assemble::{Assembly, Event, Feed, LISTING_CHUNK, Listing};
 pub use self::walk::automatic_threads;
@@ -40,6 +40,9 @@ impl fmt::Display for Method {
         })
     }
 }
+
+/// Everything that [`ScanInfo::method`] can say.
+pub const METHODS: [&str; 3] = ["MFT", "walk", "MFT + walk"];
 
 /// Live counters shared between a running scan and the UI.
 #[derive(Debug, Default)]
@@ -202,7 +205,7 @@ fn scan_into(paths: &[PathBuf], method: Method, progress: &Progress, feed: &Feed
 
 /// Scans one location and reports it to `feed` as location number `part`.
 fn scan_part(part: usize, path: &Path, method: Method, progress: &Progress, feed: &Feed) -> anyhow::Result<()> {
-    let start = Instant::now();
+    let (start, began) = (Instant::now(), SystemTime::now());
     let path = &normalize_root(path);
     if !path.is_dir() {
         anyhow::bail!("{} is not a directory", path.display());
@@ -232,6 +235,7 @@ fn scan_part(part: usize, path: &Path, method: Method, progress: &Progress, feed
         }
     };
     info.elapsed = start.elapsed();
+    info.began = Some(began);
     feed.send(Event::Done { part, info });
     Ok(())
 }

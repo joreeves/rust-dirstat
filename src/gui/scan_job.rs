@@ -121,7 +121,7 @@ impl App {
         }
         // A delete that is still running may be inside the folder, and an export reads the tree.
         if !self.jobs.is_empty() {
-            self.info("Rescanning has to wait until the delete or export that is running has finished");
+            self.info("Rescanning has to wait until the delete, save or export that is running has finished");
             return;
         }
         let Some(loaded) = &mut self.loaded else { return };
@@ -307,27 +307,27 @@ impl App {
         (progress, rx)
     }
 
-    /// Shows a finished tree.
-    #[cfg(test)]
+    /// Shows a finished tree: a scan of `targets`.
     pub(super) fn set_tree(&mut self, tree: Tree, targets: Vec<PathBuf>) {
-        let text = scanned_message(&tree);
+        self.discard();
+        self.confirm_delete = None;
         self.epoch += 1;
+        self.info(scanned_message(&tree));
         self.loaded = Some(Loaded { view: View::new(&tree), tree: Arc::new(tree), targets });
-        self.treemap.reset();
-        self.info(text);
     }
 }
 
-/// The status message for a scan that has just finished.
+/// The status message for a scan that has just finished, or a saved one that has just been opened.
 fn scanned_message(tree: &Tree) -> String {
     let root = tree.node(tree.root());
-    let mut text = format!(
-        "Scanned {} files ({}) in {:.1} s using {}",
-        format_count(root.files),
-        format_size(root.size),
-        tree.info.elapsed.as_secs_f64(),
-        tree.info.method
-    );
+    let what = format!("{} files ({})", format_count(root.files), format_size(root.size));
+    let mut text = match &tree.info.file {
+        Some(file) => {
+            let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy();
+            format!("Opened {name}: {what}, scanned {}", tree.info.ago())
+        }
+        None => format!("Scanned {what} in {:.1} s using {}", tree.info.elapsed.as_secs_f64(), tree.info.method),
+    };
     if let Some(note) = &tree.info.note {
         text.push_str(&format!(" — {note}"));
     }

@@ -45,11 +45,17 @@ pub enum Action {
     AskDelete(NodeId),
     Delete(NodeId),
     Rescan(NodeId),
+    /// Save the scan on screen to a file.
+    SaveScan,
+    /// Open a saved scan.
+    OpenSaved,
     Export(ExportFormat),
     /// Open the dialog for choosing two locations to compare.
     OpenCompare,
     /// Pick the folder for one side in the compare dialog.
     BrowseCompare(Side),
+    /// Pick a saved scan for one side in the compare dialog.
+    BrowseCompareSaved(Side),
     /// Scan two locations and show how they differ.
     Compare(PathBuf, PathBuf),
     /// List items that are the same on both sides in the comparison table too.
@@ -67,11 +73,11 @@ pub fn can_delete(tree: &Tree, id: NodeId) -> bool {
 }
 
 /// Items of the right-click menu for a node (used by the tree table and the treemap). While
-/// the tree is still `scanning`, nothing in it can be rescanned or deleted.
+/// the tree is still `scanning`, nothing in it can be rescanned or deleted. Nor in a saved scan.
 pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, actions: &mut Vec<Action>) {
     let node = tree.node(id);
     let has_path = !node.is_synthetic() && tree.path_of(id).is_some();
-    let deletable = can_delete(tree, id) && !scanning;
+    let changeable = !scanning && !tree.is_saved();
     let mut item = |ui: &mut egui::Ui, enabled: bool, label: &str, action: Action| {
         if ui.add_enabled(enabled, Button::new(label)).clicked() {
             actions.push(action);
@@ -85,8 +91,11 @@ pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, 
     item(ui, true, "Select in tree", Action::Select { id, reveal: true });
     if node.is_dir() {
         item(ui, node.weight > 0, "Zoom treemap here", Action::Zoom(id));
-        item(ui, has_path && !scanning, "Rescan this folder", Action::Rescan(id));
+        item(ui, has_path && changeable, "Rescan this folder", Action::Rescan(id));
     }
     ui.separator();
-    item(ui, deletable, &format!("Move to {TRASH}…"), Action::AskDelete(id));
+    item(ui, changeable && can_delete(tree, id), &format!("Move to {TRASH}…"), Action::AskDelete(id));
+    if tree.is_saved() {
+        ui.weak("Saved scan: click Rescan to make changes");
+    }
 }

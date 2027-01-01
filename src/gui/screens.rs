@@ -9,6 +9,7 @@ use eframe::egui::{self, Button, ProgressBar, RichText};
 use super::App;
 use super::actions::Action;
 use super::compare::CompareJob;
+use super::open_job::OpenJob;
 use super::scan_job::ScanJob;
 use crate::scan::{Progress, mft};
 use crate::util::{format_count, format_size, paths_label};
@@ -39,10 +40,14 @@ impl App {
     }
 
     pub(super) fn welcome(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        // (A saved scan is being opened.)
+        if self.busy() {
+            ui.disable();
+        }
         ui.vertical_centered(|ui| {
             ui.add_space(32.0);
             ui.label(RichText::new(crate::APP_NAME).size(34.0).strong());
-            ui.label("See where your disk space goes. Select one or more drives and click Scan, or open a folder.");
+            ui.label("See where your disk space goes. Select one or more drives and click Scan, or open a folder or a saved scan.");
             ui.add_space(24.0);
             ui.allocate_ui(egui::vec2(600.0, 0.0), |ui| {
                 // Drive letters fit a small button; folders like /home need more room.
@@ -82,10 +87,13 @@ impl App {
                 self.multi_drive_buttons(ui, actions);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_sized([180.0, 32.0], Button::new("📂 Open folder…")).clicked() {
+                    if ui.add_sized([150.0, 32.0], Button::new("📂 Open folder…")).clicked() {
                         actions.push(Action::ChooseFolder);
                     }
-                    let compare = ui.add_sized([260.0, 32.0], Button::new("↔ Compare two drives or folders…"));
+                    if ui.add_sized([170.0, 32.0], Button::new("💾 Open saved scan…")).clicked() {
+                        actions.push(Action::OpenSaved);
+                    }
+                    let compare = ui.add_sized([250.0, 32.0], Button::new("↔ Compare two drives or folders…"));
                     if compare.on_hover_text("See what differs between two locations, e.g. a disk and its backup").clicked() {
                         actions.push(Action::OpenCompare);
                     }
@@ -150,6 +158,19 @@ pub(super) fn scan_strip(ui: &mut egui::Ui, job: &ScanJob, actions: &mut Vec<Act
     });
     // Always one line, so the views below don't move as the text changes.
     ui.add(egui::Label::new(RichText::new(p.current()).weak()).truncate());
+    ui.add_space(2.0);
+}
+
+/// Progress of opening a saved scan, above whatever is on screen meanwhile.
+pub(super) fn opening_strip(ui: &mut egui::Ui, job: &OpenJob, actions: &mut Vec<Action>) {
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        spinner(ui);
+        ui.strong(format!("Opening {}", job.path.display()));
+        ui.label(format!("{:.1} s", job.started.elapsed().as_secs_f64()));
+        cancel_button(ui, &job.progress, actions);
+        ui.label(RichText::new(counters(&job.progress)).weak());
+    });
     ui.add_space(2.0);
 }
 

@@ -7,6 +7,7 @@ mod dialogs;
 mod diff_view;
 mod ext_view;
 mod jobs;
+mod open_job;
 mod scan_job;
 mod screens;
 mod settings;
@@ -31,6 +32,7 @@ use self::actions::Action;
 use self::compare::{CompareDialog, CompareJob, Compared};
 use self::dialogs::{OpenDialog, Purpose};
 use self::jobs::Job;
+use self::open_job::OpenJob;
 use self::scan_job::{GROW_BUDGET, HIDDEN_GROW_BUDGET, Loaded, ScanJob};
 use self::settings::SettingsDialog;
 use self::task::Task;
@@ -44,8 +46,9 @@ use crate::settings::Store;
 use crate::update::{self, Installed};
 
 /// Opens the main window. If `initial` is not empty, scanning starts right away (several
-/// locations are combined into one view). With `compare`, the two `initial` locations are
-/// compared instead. Without a `method`, it is the one that was chosen last.
+/// locations are combined into one view), or if it is a saved scan, that is opened. With `compare`,
+/// the two `initial` locations are compared instead. Without a `method`, it is the one that was
+/// chosen last.
 pub fn run(initial: Vec<PathBuf>, compare: bool, method: Option<Method>) -> anyhow::Result<()> {
     let store = Store::open(crate::settings::default_file());
     let options = eframe::NativeOptions {
@@ -73,7 +76,7 @@ pub fn run(initial: Vec<PathBuf>, compare: bool, method: Option<Method>) -> anyh
         Box::new(move |cc| {
             let mut app = App::new(cc, method, store);
             if !compare {
-                app.start_scan(initial, &cc.egui_ctx);
+                app.open_or_scan(initial, &cc.egui_ctx);
             } else if let Ok(pair) = <[PathBuf; 2]>::try_from(initial) {
                 app.start_compare(pair, &cc.egui_ctx);
             }
@@ -197,6 +200,8 @@ pub struct App {
     /// Drives ticked for a multi-drive scan.
     selected_drives: BTreeSet<PathBuf>,
     scan: Option<ScanJob>,
+    /// Opening a saved scan.
+    opening: Option<OpenJob>,
     loaded: Option<Loaded>,
     compare_job: Option<CompareJob>,
     /// Shown instead of `loaded` after comparing two locations.
@@ -207,7 +212,7 @@ pub struct App {
     treemap: TreemapView,
     /// Counts the trees shown so far, so a job's result is never applied to a later tree.
     epoch: u64,
-    /// The deletes and exports that are running, or wait for the tree to show what they did.
+    /// The deletes, saves and exports that are running, or wait for the tree to show what they did.
     jobs: Vec<Job>,
     /// A folder to rescan as soon as nothing else reads the tree, and the [`Self::epoch`] it
     /// belongs to.
@@ -239,6 +244,7 @@ impl App {
             drives_task: None,
             selected_drives: BTreeSet::new(),
             scan: None,
+            opening: None,
             loaded: None,
             compare_job: None,
             compared: None,
@@ -269,9 +275,9 @@ impl App {
         self.message = Some(Message { text: text.into(), error: true, at: Instant::now() });
     }
 
-    /// A scan or comparison is running.
+    /// A scan or comparison is running, or a saved scan is being opened.
     fn busy(&self) -> bool {
-        self.scan.is_some() || self.compare_job.is_some()
+        self.scan.is_some() || self.compare_job.is_some() || self.opening.is_some()
     }
 
     /// The tree on screen and its view state (a scan or a comparison).
@@ -320,6 +326,7 @@ impl App {
         // often a chance to use it.
         let hidden = ctx.input(|i| i.viewport().visible() == Some(false));
         self.poll_scan(if hidden { HIDDEN_GROW_BUDGET } else { GROW_BUDGET });
+        self.poll_open();
         self.poll_compare();
         self.poll_jobs();
         self.poll_dialog(ctx);
@@ -389,6 +396,9 @@ impl App {
                 if let Some(job) = &self.scan {
                     job.progress.cancel.store(true, Ordering::Relaxed);
                 }
+                if let Some(job) = &self.opening {
+                    job.progress.cancel.store(true, Ordering::Relaxed);
+                }
                 if let Some(job) = &self.compare_job {
                     for p in &job.progress {
                         p.cancel.store(true, Ordering::Relaxed);
@@ -409,7 +419,9 @@ impl App {
             Action::InstallUpdate => self.start_update(ctx),
             Action::Elevate => {
                 let mut args = vec!["gui".to_string()];
-                if let Some(l) = &self.loaded {
+                if let Some(file) = self.loaded.as_ref().and_then(|l| l.tree.info.file.as_ref()) {
+                    args.push(file.display().to_string());
+                } else if let Some(l) = &self.loaded {
                     args.extend(l.targets.iter().map(|p| p.display().to_string()));
                 } else if let Some(c) = &self.compared {
                     args.push("--compare".into());
@@ -448,6 +460,9 @@ impl App {
             Action::AskDelete(_) | Action::Delete(_) | Action::Rescan(_) if self.scan.is_some() => {
                 self.info("Deleting and rescanning have to wait until the scan has finished");
             }
+            Action::AskDelete(_) | Action::Delete(_) | Action::Rescan(_) if self.loaded.as_ref().is_some_and(|l| l.tree.is_saved()) => {
+                self.info("This is a saved scan, and the disk may have changed since. Click Rescan first.");
+            }
             Action::AskDelete(id) | Action::Delete(id) if self.has_mounts(id) => {
                 let path = self.node_path(id).unwrap_or_default();
                 self.error(format!("{} can't be moved to the {}: a disk or share is mounted there", path.display(), platform::TRASH));
@@ -455,9 +470,12 @@ impl App {
             Action::AskDelete(id) => self.confirm_delete = Some(id),
             Action::Delete(id) => self.start_delete(id, ctx),
             Action::Rescan(id) => self.start_rescan(id, ctx),
+            Action::SaveScan => self.ask_path(Purpose::Save, ctx),
+            Action::OpenSaved => self.ask_path(Purpose::Open, ctx),
             Action::Export(format) => self.ask_path(Purpose::Export(format), ctx),
             Action::OpenCompare => self.open_compare_dialog(),
             Action::BrowseCompare(side) => self.ask_path(Purpose::Compare(side), ctx),
+            Action::BrowseCompareSaved(side) => self.ask_path(Purpose::CompareSaved(side), ctx),
             Action::Compare(left, right) => self.start_compare([left, right], ctx),
             Action::ShowIdentical(show) => {
                 if let Some(c) = &mut self.compared {
@@ -520,6 +538,10 @@ impl eframe::App for App {
         let keys = !self.dialog_open();
         let layout = &mut self.store.settings.layout;
         let height = ui.available_height();
+        // Whatever is on screen stays there until the saved scan has been read.
+        if let Some(job) = &self.opening {
+            egui::Panel::top("open-progress").show(ui, |ui| screens::opening_strip(ui, job, &mut actions));
+        }
         // A scan's tree is shown as soon as there is something in it. Until then there's only
         // progress.
         let nothing_yet = self.loaded.as_ref().is_none_or(|l| l.tree.node(l.tree.root()).children.is_empty());

@@ -6,6 +6,21 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Saved scans.** **💾 Save > Save scan…** writes the scan on screen to a `.dirstat` file, and **Open
+  saved scan…** shows it again later, with its tree, file types and treemap. The status bar says how
+  old it is. Nothing can be deleted from a saved scan until you rescan, because the disk may have
+  changed since.
+- **See what has changed since.** **↔ Compare…** also takes a saved scan on either side. From a saved
+  scan on screen, it suggests comparing it with the same location as it is now.
+- `scan` has `--save FILE`, and `gui`, `scan` and `diff` accept a saved scan in place of a drive or
+  folder.
+
+### Changed
+
+- **💾 Export** in the toolbar is now **💾 Save**. The exports to CSV and JSON are in there too.
+
 ## [0.9.0] - 2026-12-30
 
 ### Added

@@ -208,6 +208,7 @@ impl Assembly {
             let mut merged = ScanInfo::default();
             let mut notes = Vec::new();
             for (part, info) in &self.done {
+                merged.began = merged.began.into_iter().chain(info.began).min();
                 merged.elapsed += info.elapsed;
                 merged.unreadable += info.unreadable;
                 merged.bad_records += info.bad_records;

@@ -1,4 +1,4 @@
-//! Deleting and exporting, which run in the background, and applying what they did.
+//! Deleting, saving and exporting, which run in the background, and applying what they did.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -13,9 +13,10 @@ use super::task::Task;
 use crate::export;
 use crate::model::NodeId;
 use crate::platform::{self, TRASH};
+use crate::{saved, scan};
 use crate::util::{format_count, format_sizes};
 
-/// A delete or an export that runs in the background.
+/// A delete, a save or an export that runs in the background.
 pub(super) struct Job {
     pub(super) kind: JobKind,
     /// What is deleted, or the file that is written.
@@ -29,6 +30,8 @@ pub(super) struct Job {
 pub(super) enum JobKind {
     /// `epoch` is [`App::epoch`] when the job started: the tree `node` belongs to.
     Delete { epoch: u64, node: NodeId },
+    /// Saving the scan, to open it again later.
+    Save,
     Export,
 }
 
@@ -60,7 +63,11 @@ impl App {
         ctx: &egui::Context,
         work: impl FnOnce(&Path) -> Outcome + Send + 'static,
     ) {
-        let name = if kind == JobKind::Export { "export" } else { "delete" };
+        let name = match kind {
+            JobKind::Delete { .. } => "delete",
+            JobKind::Save => "save",
+            JobKind::Export => "export",
+        };
         let target = path.clone();
         match Task::spawn(name, ctx, move || work(&target)) {
             Ok(task) => {
@@ -85,11 +92,13 @@ impl App {
         }
     }
 
-    /// Shows what a background job did. Returns `false` if that has to wait: the treemap or an
+    /// Shows what a background job did. Returns `false` if that has to wait: the treemap, a save or an
     /// export can be reading the tree, which can't change meanwhile. (Changing a copy instead
     /// would take the window far longer than they need.)
     pub(super) fn finish_job(&mut self, kind: JobKind, path: &Path, outcome: &Outcome) -> bool {
         match (kind, outcome) {
+            (JobKind::Save, Ok(())) => self.info(format!("Saved the scan to {}", path.display())),
+            (JobKind::Save, Err(e)) => self.error(format!("Could not save the scan to {}: {e}", path.display())),
             (JobKind::Export, Ok(())) => self.info(format!("Exported to {}", path.display())),
             (JobKind::Export, Err(e)) => self.error(format!("Export to {} failed: {e}", path.display())),
             (JobKind::Delete { .. }, Err(e)) => self.error(format!("Could not delete {}: {e}", path.display())),
@@ -110,6 +119,21 @@ impl App {
             }
         }
         true
+    }
+
+    /// Saves the scan on screen to `path`.
+    pub(super) fn save_scan(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let Some(l) = &self.loaded else { return };
+        let (tree, mut locations) = (l.tree.clone(), l.targets.clone());
+        let doing = format!("Saving the scan to {}…", path.display());
+        self.start_job(JobKind::Save, path, doing, ctx, move |path| {
+            // A relative path would mean something else the next time. (Those of a saved scan can be
+            // from another computer.)
+            if !tree.is_saved() {
+                locations = locations.iter().map(|path| scan::normalize_root(path)).collect();
+            }
+            saved::save(&tree, &locations, path).map_err(|e| format!("{e:#}"))
+        });
     }
 
     /// Writes the tree on screen to `path`.

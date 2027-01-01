@@ -11,9 +11,11 @@ use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::{Add, AddAssign, Sub};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rayon::prelude::*;
+
+use crate::util::format_ago;
 
 /// Index of a node in a [`Tree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -29,7 +31,8 @@ impl NodeId {
 /// `Node::ext` value for directories and other nodes that have no extension slot.
 pub const NO_EXT: u32 = u32::MAX;
 
-/// Bit flags stored in [`Node::flags`].
+/// Bit flags stored in [`Node::flags`]. Saved scans have these numbers in them (see
+/// [`crate::saved`]), so none may ever mean something else.
 pub mod flags {
     /// A directory (has children, or could have).
     pub const DIR: u8 = 1;
@@ -253,11 +256,23 @@ pub struct ScanInfo {
     pub method: &'static str,
     /// Why the preferred method was not used, if a fallback happened.
     pub note: Option<String>,
+    /// When the scan began, if that is known.
+    pub began: Option<SystemTime>,
     pub elapsed: Duration,
     /// Directories that could not be listed.
     pub unreadable: u64,
     /// MFT records skipped because they were malformed or torn.
     pub bad_records: u64,
+    /// For a saved scan, the file it was opened from.
+    pub file: Option<PathBuf>,
+}
+
+impl ScanInfo {
+    /// How long ago the scan was, e.g. `3 days ago`.
+    pub fn ago(&self) -> String {
+        // (A clock that was set back since makes it a scan from the future.)
+        self.began.map_or_else(|| "at an unknown time".to_owned(), |at| format_ago(at.elapsed().unwrap_or_default()))
+    }
 }
 
 /// One item of a folder, as a scanner lists it (see [`Tree::add_listing`]).
@@ -408,13 +423,19 @@ impl Tree {
     pub fn new(root_path: impl Into<PathBuf>) -> Self {
         let root_path = root_path.into();
         let name = root_path.display().to_string();
-        let root = Record { sizes: Sizes::default(), parent: NO_PARENT, detail: 0, name_at: 0, name_len: 0, flags: flags::DIR, removed: false };
+        Self::with_root(root_path, &name, 0)
+    }
+
+    /// Like [`Self::new`], with a root that has this name and also these flags.
+    pub fn with_root(root_path: impl Into<PathBuf>, name: &str, root_flags: u8) -> Self {
+        let root_flags = root_flags | flags::DIR;
+        let root = Record { sizes: Sizes::default(), parent: NO_PARENT, detail: 0, name_at: 0, name_len: 0, flags: root_flags, removed: false };
         let mut tree = Self {
             nodes: vec![root],
             folders: vec![Folder::default()],
             names: String::new(),
             root: NodeId(0),
-            root_path,
+            root_path: root_path.into(),
             exts: Vec::new(),
             ext_map: HashMap::new(),
             ext_order: Vec::new(),
@@ -423,17 +444,14 @@ impl Tree {
             pending: Pending::default(),
             info: ScanInfo::default(),
         };
-        tree.set_name(tree.root, &name);
+        tree.set_name(tree.root, name);
         tree
     }
 
     /// A tree whose root only groups its children, such as several drives side by side. The
     /// root has no path of its own, so each child's name is a full path.
     pub fn virtual_root(name: &str) -> Self {
-        let mut tree = Self::new(PathBuf::new());
-        tree.set_name(tree.root, name);
-        tree.nodes[0].flags |= flags::GROUP;
-        tree
+        Self::with_root(PathBuf::new(), name, flags::GROUP)
     }
 
     /// Builds and finalizes a tree written out as a [`ScanNode`] whose root is `root_path`.
@@ -455,6 +473,12 @@ impl Tree {
 
     pub fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    /// Whether this is a saved scan that was opened. The disk may look different by now, so nothing
+    /// may be deleted because of what it shows.
+    pub fn is_saved(&self) -> bool {
+        self.info.file.is_some()
     }
 
     /// Which size of its items the tree goes by.

@@ -11,6 +11,7 @@ pub mod export;
 pub mod gui;
 pub mod model;
 pub mod platform;
+pub mod saved;
 pub mod scan;
 pub mod settings;
 pub mod treemap;

@@ -22,6 +22,7 @@ use crate::util::{format_count, format_size};
 
 mod flicker;
 mod mft_scan;
+mod saved_scans;
 mod screenshots;
 mod settings;
 
@@ -1185,7 +1186,7 @@ fn compare_dialog_does_not_wait_for_a_slow_location() {
     assert!(!is_disabled(h.get_by_label("Compare")));
     fs::remove_dir_all(&b.root).unwrap();
     h.event(Event::WindowFocused(true));
-    wait_for_label(&mut h, "The right location isn't a drive or folder.");
+    wait_for_label(&mut h, "The right location isn't a drive, folder or saved scan.");
 
     let slow = "\\\\slow-server\\share".to_string();
     h.state_mut().compare_dialog.as_mut().unwrap().right = slow;
@@ -1202,7 +1203,7 @@ fn compare_dialog_does_not_wait_for_a_slow_location() {
     let _ = answer.send(Ok(()));
     h.run_steps(2);
     assert!(is_disabled(h.get_by_label("Compare")));
-    wait_for_label(&mut h, "The right location isn't a drive or folder.");
+    wait_for_label(&mut h, "The right location isn't a drive, folder or saved scan.");
 }
 
 #[test]
@@ -1214,7 +1215,7 @@ fn compare_dialog_checks_the_locations() {
     h.run_steps(4);
     // One drive: the right side is left for the user to choose.
     assert_eq!(h.state().compare_dialog.as_ref().unwrap().right, "");
-    h.get_by_label("Choose a drive or folder for both sides.");
+    h.get_by_label("Choose a drive, folder or saved scan for both sides.");
     assert!(is_disabled(h.get_by_label("Compare")));
 
     let same = a.root.join("alpha_dir").display().to_string();
@@ -1228,7 +1229,7 @@ fn compare_dialog_checks_the_locations() {
     assert!(h.state().compare_job.is_none(), "nothing to compare");
 
     h.state_mut().compare_dialog.as_mut().unwrap().right = a.root.join("missing").display().to_string();
-    wait_for_label(&mut h, "The right location isn't a drive or folder.");
+    wait_for_label(&mut h, "The right location isn't a drive, folder or saved scan.");
 
     h.state_mut().compare_dialog.as_mut().unwrap().right = a.root.display().to_string();
     h.run_steps(2);
