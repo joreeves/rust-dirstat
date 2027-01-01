@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Button};
 
+use super::duplicates_view::Tab;
 use crate::diff::Side;
+use crate::duplicates::Keep;
 use crate::model::{Measure, NodeId, Tree};
 use crate::platform::{FILE_MANAGER, TRASH};
 use crate::scan::Method;
@@ -33,6 +35,8 @@ pub enum Action {
     InstallUpdate,
     /// Select a node; `reveal` expands its ancestors and scrolls the tree to it.
     Select { id: NodeId, reveal: bool },
+    /// The same with `reveal`, and go to the tree if it isn't on screen.
+    SelectInTree(NodeId),
     Toggle(NodeId),
     SelectParent,
     Zoom(NodeId),
@@ -45,6 +49,21 @@ pub enum Action {
     AskDelete(NodeId),
     Delete(NodeId),
     Rescan(NodeId),
+    /// Go to the tree or the duplicates.
+    ShowTab(Tab),
+    /// Leave out files smaller than this in the next search for duplicates.
+    SetSmallestDuplicate(u64),
+    FindDuplicates,
+    /// Stop the search, or the delete.
+    CancelDuplicates,
+    /// Show or hide the files of a group of duplicates.
+    ToggleGroup(usize),
+    /// Tick one of the files of a group for deleting, or take the tick away.
+    Tick { group: usize, file: usize, ticked: bool },
+    TickAllBut(Keep),
+    UntickAll,
+    AskDeleteTicked,
+    DeleteTicked,
     /// Save the scan on screen to a file.
     SaveScan,
     /// Open a saved scan.
@@ -88,7 +107,7 @@ pub fn context_menu(ui: &mut egui::Ui, tree: &Tree, id: NodeId, scanning: bool, 
     item(ui, has_path, &format!("Reveal in {FILE_MANAGER}"), Action::Reveal(id));
     item(ui, has_path, "Copy path", Action::CopyPath(id));
     ui.separator();
-    item(ui, true, "Select in tree", Action::Select { id, reveal: true });
+    item(ui, true, "Select in tree", Action::SelectInTree(id));
     if node.is_dir() {
         item(ui, node.weight > 0, "Zoom treemap here", Action::Zoom(id));
         item(ui, has_path && changeable, "Rescan this folder", Action::Rescan(id));

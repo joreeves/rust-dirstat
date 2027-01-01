@@ -30,9 +30,9 @@ struct Drag {
     widths: Vec<f32>,
 }
 
-/// The tables whose columns are remembered from one start to the next: a scan, its file types and a
-/// comparison.
-pub const TABLES: [&str; 3] = ["tree", "exts", "diff"];
+/// The tables whose columns are remembered from one start to the next: a scan, its file types, its
+/// duplicate files and a comparison.
+pub const TABLES: [&str; 4] = ["tree", "exts", "duplicates", "diff"];
 
 /// Where the columns of the table called `name` are remembered.
 fn state_id(name: &'static str) -> Id {

@@ -169,9 +169,11 @@ fn opening_a_big_file_can_be_cancelled() {
 
 #[test]
 fn a_saved_scan_goes_by_the_size_that_is_chosen() {
-    let (_dir, file) = in_new_folder("online.dirstat");
+    let (dir, file) = in_new_folder("online.dirstat");
+    // (Saving looks the folder up. A made-up one could be on a network drive, and take its time.)
+    let scanned = scan::normalize_root(dir.path());
     let mut h = idle_harness();
-    h.state_mut().set_tree(partly_online(), vec!["X:\\data".into()]);
+    h.state_mut().set_tree(partly_online(), vec![scanned.clone()]);
     h.run_steps(2);
     save_to(&mut h, &file);
     let (by_size, ctx) = (listed(h.state()), h.ctx.clone());
@@ -181,7 +183,7 @@ fn a_saved_scan_goes_by_the_size_that_is_chosen() {
     assert_ne!(by_size, by_disk);
     open_from(&mut h, &file);
     assert_eq!(listed(h.state()), by_disk);
-    assert_eq!(h.state().loaded.as_ref().unwrap().targets, [PathBuf::from("X:\\data")]);
+    assert_eq!(h.state().loaded.as_ref().unwrap().targets, [scanned]);
 }
 
 #[test]

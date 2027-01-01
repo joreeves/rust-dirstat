@@ -92,6 +92,18 @@ pub fn is_on_network(path: &Path) -> bool {
     mount_of(&mounts(), path).is_some_and(Mount::is_network)
 }
 
+/// Whether the files at `path` come from a program (`fuse.rclone`, `fuse.sshfs`), which may have to get
+/// them from somewhere else first.
+pub fn is_from_a_program(path: &Path) -> bool {
+    mount_of(&mounts(), path).is_some_and(|m| m.filesystem.starts_with("fuse."))
+}
+
+/// The folders of the system itself and of what the package manager has installed.
+pub fn system_folders() -> Vec<PathBuf> {
+    let folders = ["/bin", "/boot", "/etc", "/gnu", "/lib", "/lib32", "/lib64", "/nix", "/sbin", "/snap", "/usr", "/var/lib"];
+    folders.map(PathBuf::from).to_vec()
+}
+
 /// The mounts to offer as drives: `/` and the other local disks, each filesystem once.
 fn local_disks(mut mounts: Vec<Mount>) -> Vec<Mount> {
     // Of several mounts in one place, only the last can be seen.

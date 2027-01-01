@@ -20,6 +20,7 @@ use crate::platform::{FILE_MANAGER, IGNORES_CASE, TRASH};
 use crate::scan::{self, Cancelled, Progress};
 use crate::util::{format_count, format_size};
 
+mod duplicates;
 mod flicker;
 mod mft_scan;
 mod saved_scans;
@@ -47,10 +48,22 @@ fn fixture() -> Fixture {
     Fixture { _dir: dir, root }
 }
 
+/// Stands in for the trash: deletes files that tests have made, and refuses anything else.
+fn erase(paths: &[PathBuf]) -> Result<(), String> {
+    let ours = scan::normalize_root(&std::env::temp_dir());
+    for path in paths {
+        let folder = scan::normalize_root(path.parent().unwrap());
+        assert!(folder.starts_with(&ours) && folder != ours, "{} is not a test's file", path.display());
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// The app as it opens for the first time. It has no file to keep settings in: tests never read or
-/// write the real one.
+/// write the real one. Nor does it put anything in the real trash.
 fn app(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>, method: Method) -> App {
     let mut app = App::new(cc, Some(method), Store::default());
+    app.trash = erase;
     app.start_scan(initial, &cc.egui_ctx);
     app
 }

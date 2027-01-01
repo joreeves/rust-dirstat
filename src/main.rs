@@ -1,20 +1,20 @@
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
-use dirstat::cli::{DiffReportOptions, ReportOptions, print_diff_report, print_report};
+use dirstat::cli::{DiffReportOptions, ReportOptions, print_diff_report, print_duplicates, print_report};
 use dirstat::model::Measure;
 use dirstat::saved::{self, Saved};
 use dirstat::scan::{self, Cancelled, Method, Progress};
 use dirstat::update::Installed;
-use dirstat::util::{format_count, format_size};
-use dirstat::{diff, export, gui, platform, update};
+use dirstat::util::{format_count, format_size, parse_size};
+use dirstat::{diff, duplicates, export, gui, platform, update};
 
 /// Disk usage analyzer with a cushion treemap (WinDirStat-style). Run without arguments to open
 /// the window.
@@ -45,6 +45,8 @@ enum Command {
     /// size (items are matched by path; file contents aren't compared).
     #[command(visible_alias = "compare")]
     Diff(DiffArgs),
+    /// List files that have the same contents, in one or more drives or folders. Deletes nothing.
+    Duplicates(DuplicatesArgs),
     /// Check GitHub for a newer release.
     CheckUpdate,
     /// Download and install the newest release (for copies installed with the Windows installer).
@@ -137,6 +139,33 @@ struct DiffArgs {
     quiet: bool,
 }
 
+#[derive(Args)]
+struct DuplicatesArgs {
+    /// Drives or folders to search, e.g. D:\\Photos or /home/me/Photos. Files in different ones are
+    /// compared too.
+    #[arg(required = true, num_args = 1..)]
+    paths: Vec<PathBuf>,
+    /// Leave out files smaller than this, e.g. 500KB or 1GB.
+    #[arg(long, value_name = "SIZE", default_value = "1MB", value_parser = parse_size)]
+    min_size: u64,
+    /// auto = MFT when elevated on NTFS, else walk.
+    #[arg(long, value_enum, default_value_t = Method::Auto)]
+    method: Method,
+    /// Read with this many threads, 1 to 256 [default: up to 8 for a local disk, one per processor
+    /// core for a network drive].
+    #[arg(long, value_name = "N", value_parser = thread_count())]
+    threads: Option<usize>,
+    /// Groups of files listed.
+    #[arg(long, default_value_t = 20)]
+    top: usize,
+    /// Write every duplicate file to a CSV file.
+    #[arg(long, value_name = "FILE")]
+    csv: Option<PathBuf>,
+    /// Do not show live progress on stderr.
+    #[arg(long, short)]
+    quiet: bool,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -148,6 +177,7 @@ fn main() -> ExitCode {
         Some(Command::Gui { paths, method, compare }) => run_gui(paths, compare, method),
         Some(Command::Scan(args)) => exit_code(run_scan(args)),
         Some(Command::Diff(args)) => exit_code(run_diff(args)),
+        Some(Command::Duplicates(args)) => exit_code(run_duplicates(args)),
         Some(Command::CheckUpdate) => check_update(),
         Some(Command::Update) => install_update(),
     }
@@ -362,6 +392,36 @@ fn run_scan(args: ScanArgs) -> anyhow::Result<()> {
         let file = std::io::BufWriter::new(std::fs::File::create(json)?);
         export::write_json(&tree, tree.root(), args.json_depth, file)?;
         writeln!(out, "Wrote {}", json.display())?;
+    }
+    Ok(())
+}
+
+fn run_duplicates(args: DuplicatesArgs) -> anyhow::Result<()> {
+    if let Some(file) = args.paths.iter().find(|path| saved::is_file(path)) {
+        anyhow::bail!("{} is a file: only drives and folders can be searched, as their files have to be read", file.display());
+    }
+    let (scan_progress, progress) = (Progress::new(), duplicates::Progress::default());
+    let scanned = AtomicBool::new(false);
+    let status = || match scanned.load(Ordering::Relaxed) {
+        true => progress.describe().0,
+        false => format!("Scanning: {} files", format_count(scan_progress.files.load(Ordering::Relaxed))),
+    };
+    let work = || {
+        scan::with_threads(args.threads, || {
+            let tree = scan::scan_many(&args.paths, args.method, &scan_progress)?;
+            scanned.store(true, Ordering::Relaxed);
+            let found = duplicates::find(duplicates::candidates(&tree, args.min_size), &progress)?;
+            Ok((tree, found))
+        })
+    };
+    let (tree, found) = with_progress(args.quiet, status, work)?;
+
+    let mut out = std::io::stdout().lock();
+    print_duplicates(&tree, &found, args.top, &mut out)?;
+    if let Some(csv) = &args.csv {
+        let file = std::io::BufWriter::new(std::fs::File::create(csv)?);
+        export::write_duplicates_csv(&tree, &found, file)?;
+        writeln!(out, "\nWrote {}", csv.display())?;
     }
     Ok(())
 }

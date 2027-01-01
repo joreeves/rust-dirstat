@@ -16,6 +16,7 @@ A WinDirStat-style disk usage analyzer for Windows and Linux, written in Rust. I
 - **Several drives at once.** Select drives and scan them together into one combined view.
 - **Compare two drives or folders**, such as a disk and its backup. You see what is only on one side and what differs in size.
 - **Save scans** and open them again later, or compare one with today to see what has grown.
+- **Find duplicate files:** files with the same contents, wherever they are. Tick the copies you don't need and move them to the Recycle Bin in one go.
 - **Size and size on disk.** Two columns show how much is in the files and how much of the disk they take up, which is less for compressed files or ones kept online. The order, the percentages and the treemap go by whichever you choose.
 - **Linked views.** Clicking a tile selects it in the tree, and the reverse. Double-click a tile to zoom into it. Click a file type to highlight its tiles.
 - **Adjustable columns.** Drag the line between two columns to move it. Double-click a line to get the default widths back.
@@ -138,6 +139,24 @@ While a scan runs, what it has found so far is already on screen, and the tree, 
 - **What is in the file:** the name and both sizes of every file and folder, and what was scanned when. No contents. Keep in mind that names can be private before you pass one on.
 - **The format** is described at the top of [src/saved.rs](src/saved.rs). For other programs, export to CSV or JSON instead, also in the **Save** menu.
 
+### Duplicate files
+
+The **📑 Duplicates** tab above the tree finds files that have the same contents, whatever they are called and wherever they are in the scan. Choose how small a file may be (at first 1 MiB) and click **🔍 Find duplicates**.
+
+![Duplicate photos and films in groups, with all but the oldest of each ticked](docs/screenshots/duplicates.png)
+
+- **The list** has a group for each file that is there more than once. The one that wastes the most space comes first. Click a copy to see it in the treemap; right-click it to open or reveal it.
+- **To get rid of copies,** tick them, or let **☑ Tick** do it: all but the oldest, or all but the newest, of each group. Then click **🗑 Move … to Recycle Bin**. It shows what is about to go and asks first.
+- **One copy always stays.** The last one in a group can't be ticked. Right before a file goes, rust-dirstat checks that it and a copy that stays are still as they were when it read them. If not, the file is left alone, and the window says so.
+- **How it compares:** only files of the same size are read, first how they begin (64 KB) and then, if that is the same, the rest. Two files count as the same if their SHA-256 is.
+- **What it leaves out:**
+  - the Windows folder (on Linux `/usr`, `/etc` and the other folders of the system) and the Recycle Bin;
+  - files that are only kept online, as OneDrive does, and drives that a program provides, such as Google Drive's: reading those would download them;
+  - empty files, and further names of a file that is listed already (hard links): deleting one of those frees nothing.
+- **Programs can need their own copy of a file.** Leave the copies in the folders of programs and games alone.
+- **How long it takes** depends on how much there is to read. The search can be cancelled, and everything but deleting and rescanning folders works meanwhile.
+- **The Recycle Bin** still takes up the space until you empty it.
+
 ### Size or size on disk
 
 **Measure by** in the toolbar decides which of the two sizes counts: for the order of the tree, the percentages, the file types and the areas in the treemap. The other one is dimmed in the tree. What the difference is, is under [How sizes are counted](#how-sizes-are-counted).
@@ -156,7 +175,7 @@ The window also remembers which size to measure by, the scan method, its size, a
 
 - **Where they are:** in `%APPDATA%\rust-dirstat\settings.json`, or `~/.config/rust-dirstat/settings.json` on Linux. Delete that file to start afresh. Uninstalling leaves it there.
 - **With two windows open,** the one that saves last wins. Each saves when a setting changes and when it closes.
-- **The commands** `scan` and `diff` don't use them, so a script does the same for everyone. They have `--threads N` instead.
+- **The commands** `scan`, `diff` and `duplicates` don't use them, so a script does the same for everyone. They have `--threads N` instead.
 
 ### Command line
 
@@ -179,6 +198,10 @@ rust-dirstat scan before.dirstat         # report on a saved scan
 rust-dirstat diff D:\ E:\Backup          # compare two drives/folders (alias: compare)
 rust-dirstat diff D:\Photos E:\Photos --depth 2 --files 20 --csv differences.csv
 rust-dirstat diff before.dirstat D:\     # what has changed since that scan
+
+rust-dirstat duplicates D:\Photos        # list files with the same contents; deletes nothing
+rust-dirstat duplicates D:\ E:\ --min-size 10MB --csv duplicates.csv
+
 rust-dirstat check-update                # is there a newer release?
 rust-dirstat update                      # install it (copies installed with setup.exe)
 rust-dirstat --version
@@ -190,9 +213,9 @@ On Linux the commands are the same, with paths such as `/home/me/projects`.
 - `auto` uses the MFT when it can and otherwise falls back to the walk, saying why (for example `MFT unavailable: not elevated`).
 - `mft` fails instead of falling back.
 - `walk` always walks folders.
-- Without it, `scan` and `diff` use `auto`, and the window uses the method you chose in it last.
+- Without it, `scan`, `diff` and `duplicates` use `auto`, and the window uses the method you chose in it last.
 
-`--threads N` (for `scan` and `diff`) reads with N threads, from 1 to 256, instead of as many as suit the disk.
+`--threads N` (for `scan`, `diff` and `duplicates`) reads with N threads, from 1 to 256, instead of as many as suit the disk.
 
 ### Keys
 
@@ -202,6 +225,8 @@ In the tree:
 - **Home/End** jump to the first or last row.
 - **Enter** opens a file or expands a folder.
 - **Delete** asks before moving the item to the Recycle Bin (Trash on Linux).
+
+In the list of duplicates, **↑/↓** go from file to file, **Space** ticks one and **Enter** opens it.
 
 ## How sizes are counted
 
@@ -295,12 +320,13 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `src/scan/mft/` | Raw MFT reader. `boot`, `fixup`, `runs`, `record` and `chunk` are pure parsers that never panic on bad data. `io` does the aligned volume reads and finds the `$MFT`, even when it's fragmented through `$ATTRIBUTE_LIST`. `index` joins the records into folders while the reading goes on, and reports each item as soon as its place is known. |
 | `src/treemap/` | Squarified layout, from a compact outline of the tree that is kept between redraws, and van Wijk cushion shading into an RGBA buffer on all cores |
 | `src/gui/` | eframe app. `mod.rs` holds its state and puts each frame together |
-| `src/gui/scan_job.rs`, `open_job.rs`, `compare.rs`, `jobs.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, opening saved ones, comparisons, deletes, saves and exports, updating the app, and file dialogs |
+| `src/gui/scan_job.rs`, `open_job.rs`, `compare.rs`, `jobs.rs`, `duplicates_job.rs`, `updates.rs`, `dialogs.rs` | What runs in the background: scans, opening saved ones, comparisons, deletes, saves and exports, the search for duplicates, updating the app, and file dialogs |
 | `src/gui/task.rs` | Runs a piece of work on a thread and hands its result to a later frame |
 | `src/gui/toolbar.rs`, `screens.rs`, `settings.rs` | The toolbar and status bar; the welcome and progress screens; the Settings dialog |
-| `src/gui/tree_view.rs`, `ext_view.rs`, `diff_view.rs`, `columns.rs` | The tables: the tree, the file types and a comparison. `columns.rs` sizes their columns and moves the lines between them |
+| `src/gui/tree_view.rs`, `ext_view.rs`, `duplicates_view.rs`, `diff_view.rs`, `columns.rs` | The tables: the tree, the file types, the duplicates and a comparison. `columns.rs` sizes their columns and moves the lines between them |
 | `src/gui/treemap_view.rs` | The treemap panel, which is rendered on a background thread and uploaded as a texture |
 | `src/diff.rs` | Comparing two scans: matches the trees by path into one tree sized by the bytes that differ, with per-item left/right sizes and status |
+| `src/duplicates/` | Finding files with the same contents (`find.rs`) and deleting copies safely (`delete.rs`). `mod.rs` has the groups and the rule that one copy always stays |
 | `src/export.rs`, `src/cli.rs` | CSV/JSON writers and the text reports |
 | `src/saved.rs` | Saved scans: the format of the file, and reading it without trusting anything in it |
 | `src/settings.rs` | What the window remembers, and the file it is in |

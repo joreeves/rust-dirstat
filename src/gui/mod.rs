@@ -5,6 +5,8 @@ mod columns;
 mod compare;
 mod dialogs;
 mod diff_view;
+mod duplicates_job;
+mod duplicates_view;
 mod ext_view;
 mod jobs;
 mod open_job;
@@ -31,6 +33,8 @@ use eframe::egui::{self, Color32};
 use self::actions::Action;
 use self::compare::{CompareDialog, CompareJob, Compared};
 use self::dialogs::{OpenDialog, Purpose};
+use self::duplicates_job::{DuplicatesJob, Trash, Work, move_to_trash};
+use self::duplicates_view::Tab;
 use self::jobs::Job;
 use self::open_job::OpenJob;
 use self::scan_job::{GROW_BUDGET, HIDDEN_GROW_BUDGET, Loaded, ScanJob};
@@ -218,6 +222,14 @@ pub struct App {
     /// belongs to.
     rescan_waiting: Option<(u64, NodeId)>,
     confirm_delete: Option<NodeId>,
+    /// Searching for duplicates, or moving some to the trash.
+    duplicates_job: Option<DuplicatesJob>,
+    /// The size of the smallest files to search.
+    smallest_duplicate: u64,
+    /// Asking whether to delete the ticked duplicates.
+    confirm_ticked: bool,
+    /// How to delete something. (Tests have a way that leaves nothing in the real trash.)
+    trash: Trash,
     message: Option<Message>,
     /// A newer release, once the background update check has found one.
     update: Option<update::Release>,
@@ -255,6 +267,10 @@ impl App {
             jobs: Vec::new(),
             rescan_waiting: None,
             confirm_delete: None,
+            duplicates_job: None,
+            smallest_duplicate: crate::duplicates::SMALLEST,
+            confirm_ticked: false,
+            trash: move_to_trash,
             message: None,
             update: None,
             update_check: None,
@@ -292,6 +308,11 @@ impl App {
     /// long enough to notice, so that happens on a thread of its own.
     fn discard(&mut self) {
         self.treemap.reset();
+        self.confirm_ticked = false;
+        // (A delete goes on. It doesn't need the scan.)
+        if let Some(job) = self.duplicates_job.take_if(|job| matches!(job.work, Work::Find(_))) {
+            job.progress.cancel();
+        }
         let old = (self.loaded.take(), self.compared.take());
         if old.0.is_some() || old.1.is_some() {
             // (If the thread can't be started, it is freed right here.)
@@ -329,6 +350,7 @@ impl App {
         self.poll_open();
         self.poll_compare();
         self.poll_jobs();
+        self.poll_duplicates();
         self.poll_dialog(ctx);
         self.apply_measure();
         if let Some((_, id)) = self.rescan_waiting.take().filter(|&(epoch, _)| epoch == self.epoch) {
@@ -352,6 +374,9 @@ impl App {
                 l.view.zoom = tree.root();
             }
             l.view.rows_dirty = true;
+            if let Some(duplicates) = &mut l.duplicates {
+                duplicates.set_measure(self.store.settings.measure);
+            }
             self.treemap.invalidate();
         }
     }
@@ -362,14 +387,14 @@ impl App {
             // About 60 fps for the spinner, the counters and the growing tree (frames aren't
             // paced by vsync).
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if !self.jobs.is_empty() || self.rescan_waiting.is_some() || self.measure_changed() {
+        } else if !self.jobs.is_empty() || self.duplicates_job.is_some() || self.rescan_waiting.is_some() || self.measure_changed() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 
     /// A dialog is open, which has the keyboard to itself.
     fn dialog_open(&self) -> bool {
-        self.confirm_delete.is_some() || self.compare_dialog.is_some() || self.settings_dialog.is_some() || self.dialog.is_some()
+        self.confirm_delete.is_some() || self.confirm_ticked || self.compare_dialog.is_some() || self.settings_dialog.is_some() || self.dialog.is_some()
     }
 
     fn node_path(&self, id: NodeId) -> Option<PathBuf> {
@@ -463,6 +488,13 @@ impl App {
             Action::AskDelete(_) | Action::Delete(_) | Action::Rescan(_) if self.loaded.as_ref().is_some_and(|l| l.tree.is_saved()) => {
                 self.info("This is a saved scan, and the disk may have changed since. Click Rescan first.");
             }
+            Action::AskDelete(_) | Action::Delete(_) | Action::Rescan(_) if self.duplicates_job.is_some() => {
+                let what = match self.duplicates_job.as_ref().map(|job| &job.work) {
+                    Some(Work::Delete { .. }) => format!("the duplicates are in the {}", platform::TRASH),
+                    _ => "the search for duplicates has finished".to_owned(),
+                };
+                self.info(format!("Deleting and rescanning have to wait until {what}"));
+            }
             Action::AskDelete(id) | Action::Delete(id) if self.has_mounts(id) => {
                 let path = self.node_path(id).unwrap_or_default();
                 self.error(format!("{} can't be moved to the {}: a disk or share is mounted there", path.display(), platform::TRASH));
@@ -470,6 +502,34 @@ impl App {
             Action::AskDelete(id) => self.confirm_delete = Some(id),
             Action::Delete(id) => self.start_delete(id, ctx),
             Action::Rescan(id) => self.start_rescan(id, ctx),
+            Action::ShowTab(tab) => {
+                if let Some(l) = &mut self.loaded {
+                    l.tab = tab;
+                    if let Some(id) = l.view.selected.filter(|_| tab == Tab::Folders) {
+                        l.view.reveal(&l.tree, id);
+                    }
+                }
+            }
+            Action::SelectInTree(id) => {
+                if let Some(l) = &mut self.loaded {
+                    l.tab = Tab::Folders;
+                    apply_view_action(&l.tree, &mut l.view, Action::Select { id, reveal: true });
+                }
+            }
+            Action::SetSmallestDuplicate(size) => self.smallest_duplicate = size,
+            Action::FindDuplicates => self.find_duplicates(ctx),
+            Action::CancelDuplicates => {
+                if let Some(job) = &self.duplicates_job {
+                    job.progress.cancel();
+                }
+            }
+            Action::ToggleGroup(_) | Action::Tick { .. } | Action::TickAllBut(_) | Action::UntickAll => {
+                if let Some(duplicates) = self.loaded.as_mut().and_then(|l| l.duplicates.as_mut()) {
+                    duplicates.apply(&action);
+                }
+            }
+            Action::AskDeleteTicked => self.ask_delete_ticked(),
+            Action::DeleteTicked => self.delete_ticked(ctx),
             Action::SaveScan => self.ask_path(Purpose::Save, ctx),
             Action::OpenSaved => self.ask_path(Purpose::Open, ctx),
             Action::Export(format) => self.ask_path(Purpose::Export(format), ctx),
@@ -558,7 +618,17 @@ impl eframe::App for App {
             let mut panels = Panels { height, view: &mut loaded.view, actions: &mut actions };
             panels.treemap(ui, &Source::Scan(tree.clone()), &mut self.treemap, &mut layout.treemap);
             panels.side(ui, "types", &mut layout.types, |ui, view, actions| ext_view::show(ui, &tree, view, actions));
-            panels.table(ui, |ui, view, actions| tree_view::show(ui, &tree, view, actions));
+            let (tab, duplicates) = (loaded.tab, loaded.duplicates.as_ref());
+            panels.table(ui, |ui, view, actions| {
+                duplicates_view::tabs(ui, tab, actions);
+                match tab {
+                    Tab::Folders => tree_view::show(ui, &tree, view, actions),
+                    Tab::Duplicates => {
+                        let (job, smallest) = (self.duplicates_job.as_ref(), self.smallest_duplicate);
+                        duplicates_view::show(ui, &tree, view, duplicates, job, smallest, actions);
+                    }
+                }
+            });
         } else if let Some(c) = &mut self.compared {
             let (diff, show_identical) = (c.diff.clone(), c.show_identical);
             c.view.keys = keys;
@@ -575,6 +645,7 @@ impl eframe::App for App {
         }
 
         self.delete_dialog(&ctx, &mut actions);
+        self.delete_ticked_dialog(&ctx, &mut actions);
         self.compare_dialog(&ctx, &mut actions);
         self.settings_dialog(&ctx);
         self.note_layout(&ctx);

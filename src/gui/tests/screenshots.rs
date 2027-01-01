@@ -176,6 +176,35 @@ fn demo_tree() -> Tree {
     d.tree
 }
 
+/// The same drive with copies of some of its films and photos in two more folders, and what a search
+/// for duplicates finds there.
+fn demo_duplicates() -> (Tree, crate::duplicates::Found) {
+    use chrono::TimeZone;
+    let mut t = demo_tree();
+    let at = |month, day, hour, minute| chrono::Local.with_ymd_and_hms(2024, month, day, hour, minute, 0).unwrap().into();
+    let backups = find(&t, &["Backups"]);
+    let phone = t.add_child(backups, "Old phone", 0, flags::DIR);
+    let usb = t.add_child(backups, "USB stick", 0, flags::DIR);
+    let mut groups = Vec::new();
+    for (i, (folder, ext)) in [(vec!["Videos", "Holidays"], "mp4"), (vec!["Photos", "2024", "07"], "jpg")].into_iter().enumerate() {
+        let files = t.node(find(&t, &folder)).children.iter().copied();
+        let originals: Vec<NodeId> = files.filter(|&f| t.node(f).name().ends_with(ext)).skip(i).take([3, 8][i]).collect();
+        for (n, original) in originals.into_iter().enumerate() {
+            let (name, sizes, day) = (t.node(original).name().to_owned(), t.node(original).sizes(), 1 + 2 * n as u32);
+            let mut group = vec![(t.add_child(phone, &name, sizes, 0), at(9, 14, 18, 20 + n as u32))];
+            if n % 3 == 1 {
+                group.push((t.add_child(usb, &name, sizes, 0), at(11, 2, 9, 5)));
+            }
+            group.push((original, at(7, day, 11 + n as u32, 7 * n as u32)));
+            groups.push(group);
+        }
+    }
+    t.finalize();
+    let mut found = crate::duplicates::Found::made_up(&t, &groups);
+    found.elapsed = Duration::from_millis(41_300);
+    (t, found)
+}
+
 fn demo_drives() -> Vec<DriveInfo> {
     [("C:\\", "NTFS", 476 * GB, 121 * GB), ("D:\\", "NTFS", 1863 * GB, 902 * GB), ("E:\\", "exFAT", 931 * GB, 618 * GB)]
         .into_iter()
@@ -371,6 +400,19 @@ fn readme_screenshots() {
     let tree = &c.diff.tree;
     c.view.reveal(tree, photos);
     save(&mut h, "compare.png");
+
+    // Copies of some files, with all but the oldest of each ticked.
+    let mut h = harness();
+    let (tree, found) = demo_duplicates();
+    h.state_mut().set_tree(tree, vec![PathBuf::from("D:\\")]);
+    wait(&mut h, "demo treemap", scanned);
+    h.state_mut().show_duplicates(found);
+    let ctx = h.ctx.clone();
+    for action in [Action::ShowTab(Tab::Duplicates), Action::TickAllBut(crate::duplicates::Keep::Oldest)] {
+        h.state_mut().apply(action, &ctx);
+    }
+    h.key_press(Key::ArrowDown);
+    save(&mut h, "duplicates.png");
 
     // Partway through a scan: the tree so far, with the folders that haven't been read yet
     // still empty.

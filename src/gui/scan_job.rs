@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use super::view::View;
 use super::App;
+use super::duplicates_view::{Duplicates, Tab};
+use super::view::View;
 use crate::model::{Emptied, NodeId, Tree};
 use crate::scan::{self, Assembly, Cancelled, Progress};
 use crate::util::{format_count, format_size, paths_label};
@@ -36,6 +37,15 @@ pub(super) struct Loaded {
     pub(super) view: View,
     /// What was scanned (used by Rescan).
     pub(super) targets: Vec<PathBuf>,
+    pub(super) tab: Tab,
+    /// What the last search for duplicates has found in it.
+    pub(super) duplicates: Option<Duplicates>,
+}
+
+impl Loaded {
+    fn new(tree: Tree, targets: Vec<PathBuf>) -> Self {
+        Self { view: View::new(&tree), tree: Arc::new(tree), targets, tab: Tab::default(), duplicates: None }
+    }
 }
 
 /// What the scan thread sends the window.
@@ -108,9 +118,9 @@ impl App {
         self.epoch += 1;
         let (mut tree, assembly) = Assembly::new(&paths);
         tree.set_measure(self.store.settings.measure);
-        let mut view = View::new(&tree);
-        view.scanning = true;
-        self.loaded = Some(Loaded { tree: Arc::new(tree), view, targets: paths.clone() });
+        let mut loaded = Loaded::new(tree, paths.clone());
+        loaded.view.scanning = true;
+        self.loaded = Some(loaded);
         self.scan = Some(ScanJob::new(paths, progress, rx, assembly, None));
     }
 
@@ -120,7 +130,7 @@ impl App {
             return;
         }
         // A delete that is still running may be inside the folder, and an export reads the tree.
-        if !self.jobs.is_empty() {
+        if !self.jobs.is_empty() || self.duplicates_job.is_some() {
             self.info("Rescanning has to wait until the delete, save or export that is running has finished");
             return;
         }
@@ -152,6 +162,10 @@ impl App {
         let Some(loaded) = &mut self.loaded else { return };
         // Nothing else reads the tree: [`Self::start_rescan`] waited for that.
         let tree = Arc::make_mut(&mut loaded.tree);
+        if let Some(duplicates) = &mut loaded.duplicates {
+            // What is in there may be something else when it has been read again.
+            duplicates.forget(|node| tree.is_descendant_of(node, id));
+        }
         let held = tree.empty(id);
         loaded.view.validate(tree);
         loaded.view.scanning = true;
@@ -313,7 +327,7 @@ impl App {
         self.confirm_delete = None;
         self.epoch += 1;
         self.info(scanned_message(&tree));
-        self.loaded = Some(Loaded { view: View::new(&tree), tree: Arc::new(tree), targets });
+        self.loaded = Some(Loaded::new(tree, targets));
     }
 }
 

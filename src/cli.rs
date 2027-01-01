@@ -1,4 +1,4 @@
-//! Headless text reports for `rust-dirstat scan` and `rust-dirstat diff`.
+//! Headless text reports for `rust-dirstat scan`, `rust-dirstat diff` and `rust-dirstat duplicates`.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -6,8 +6,9 @@ use std::io::{self, Write};
 use std::path::MAIN_SEPARATOR;
 
 use crate::diff::{Diff, Side, Status, format_delta};
+use crate::duplicates::Found;
 use crate::model::{NodeId, Tree};
-use crate::util::{format_count, format_size, format_sizes, percent};
+use crate::util::{format_count, format_size, format_sizes, format_time, percent};
 
 #[derive(Clone, Debug)]
 pub struct ReportOptions {
@@ -131,6 +132,48 @@ fn largest(tree: &Tree, n: usize, wanted: impl Fn(NodeId) -> bool) -> Vec<NodeId
         }
     }
     heap.into_sorted_vec().into_iter().map(|Reverse((_, _, id))| id).collect()
+}
+
+/// Prints which files in `tree` have the same contents: the `top` groups that waste the most space.
+pub fn print_duplicates(tree: &Tree, found: &Found, top: usize, out: &mut impl Write) -> io::Result<()> {
+    let measure = tree.measure();
+    let groups = found.groups();
+    if groups.is_empty() {
+        writeln!(out, "No duplicate files found in {}.", tree.path_or_name(tree.root()))?;
+    } else {
+        let files: usize = groups.iter().map(|g| g.files().len()).sum();
+        writeln!(
+            out,
+            "{}  {} duplicate files in {} groups, {} could be freed",
+            tree.path_or_name(tree.root()),
+            format_count(files as u64),
+            format_count(groups.len() as u64),
+            format_size(found.wasted(measure))
+        )?;
+    }
+    writeln!(out, "Searched in {:.2} s", found.elapsed.as_secs_f64())?;
+    for note in found.notes() {
+        writeln!(out, "Note: {note}")?;
+    }
+    for group in groups.iter().take(top) {
+        let files = group.files();
+        writeln!(
+            out,
+            "\n{} files of {}, {} could be freed",
+            format_count(files.len() as u64),
+            format_size(files[0].sizes.size),
+            format_size(group.wasted(measure))
+        )?;
+        for file in files {
+            let links = if file.is_linked() { format!("  ({} hard links)", file.facts.links) } else { String::new() };
+            writeln!(out, "  {}  {}{links}", format_time(file.facts.modified), tree.path_or_name(file.node))?;
+        }
+    }
+    if groups.len() > top {
+        let more = groups.len() - top;
+        writeln!(out, "\n… {} more group{}", format_count(more as u64), if more == 1 { "" } else { "s" })?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]

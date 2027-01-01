@@ -17,6 +17,7 @@ use std::time::{Instant, SystemTime};
 
 pub use self::assemble::{Assembly, Event, Feed, LISTING_CHUNK, Listing};
 pub use self::walk::automatic_threads;
+pub(crate) use self::walk::on_scan_threads;
 use crate::model::{ScanInfo, Tree};
 
 /// Which scanner to use.

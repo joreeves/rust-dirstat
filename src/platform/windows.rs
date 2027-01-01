@@ -3,12 +3,15 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
 use std::mem::offset_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER,
@@ -18,9 +21,10 @@ use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_Q
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
     FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_STANDARD_INFO,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
     FileFullDirectoryInfo, FileStandardInfo, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW,
+    GetFileInformationByHandleEx, GetLogicalDrives, GetVolumeInformationW, QueryDosDeviceW,
 };
 use windows_sys::Win32::System::Console::{
     FreeConsole, GetConsoleMode, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
@@ -31,7 +35,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use super::DriveInfo;
+use super::{DriveInfo, FileFacts};
 use crate::model::Sizes;
 use crate::scan::folder::{Item, Kind};
 use crate::scan::mft::le::{slice_at, u32_at, u64_at};
@@ -67,19 +71,74 @@ pub fn filesystem_name(root: &Path) -> Option<String> {
 }
 
 pub fn file_id(path: &Path) -> Option<(u32, u64)> {
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(0x7)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-        .ok()?;
+    let info = information(&open_to_ask(path).ok()?).ok()?;
+    Some((info.dwVolumeSerialNumber, u64_of(info.nFileIndexHigh, info.nFileIndexLow)))
+}
+
+/// Opens the file or folder at `path` to ask about it, which works whatever others do with it.
+fn open_to_ask(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)
+}
+
+fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: zeroed is a valid bit pattern for this plain-data struct.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the handle is open for the duration of the call; `info` is a valid out pointer.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
-    (ok != 0).then(|| {
-        (info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+    if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(info) }
+}
+
+/// A number that the system hands out in two halves.
+fn u64_of(high: u32, low: u32) -> u64 {
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+pub fn file_facts(path: &Path) -> io::Result<FileFacts> {
+    facts_of(&open_to_ask(path)?)
+}
+
+pub fn facts_of(file: &File) -> io::Result<FileFacts> {
+    let info = information(file)?;
+    let has = |flags: u32| info.dwFileAttributes & flags != 0;
+    if has(FILE_ATTRIBUTE_DIRECTORY) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "it is a folder"));
+    }
+    let id = (info.dwVolumeSerialNumber.into(), u64_of(info.nFileIndexHigh, info.nFileIndexLow));
+    if id.1 == 0 {
+        // Some servers don't number their files. Then there is no telling whether two of them are one.
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "the server doesn't say which file it is"));
+    }
+    let modified = u64_of(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime);
+    Ok(FileFacts {
+        id,
+        links: info.nNumberOfLinks.into(),
+        size: u64_of(info.nFileSizeHigh, info.nFileSizeLow),
+        modified: system_time(modified),
+        online: has(FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS),
     })
+}
+
+/// The time that is `ticks` of 100 ns after the start of 1601, as the system counts it.
+fn system_time(ticks: u64) -> SystemTime {
+    const PER_SECOND: u64 = 10_000_000;
+    const UNTIL_1970: Duration = Duration::from_secs(11_644_473_600);
+    let since_1601 = Duration::new(ticks / PER_SECOND, (ticks % PER_SECOND) as u32 * 100);
+    let time = SystemTime::UNIX_EPOCH.checked_sub(UNTIL_1970).and_then(|start| start.checked_add(since_1601));
+    time.unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Opens a file to read it from front to back. One that is kept online is not downloaded.
+pub fn open_to_read(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN).open(path)
+}
+
+/// Opens a file, and as long as it is open nothing can delete, move or rename it.
+pub fn hold(path: &Path) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL)
+        .open(path)
 }
 
 /// How much of a folder's listing is asked for at a time, in units of 8 bytes: 64 KB, the most that
@@ -300,6 +359,25 @@ pub fn is_on_network(path: &Path) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a program provides the drive that `path` is on, like the one of Google Drive. It may have to
+/// download a file before it can be read, and nothing about the file says so.
+pub fn is_from_a_program(path: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else { return false };
+    let drive = wide(format!("{}:", char::from(letter)));
+    let mut device = [0u16; 1024];
+    // SAFETY: NUL-terminated string; the buffer is as long as it says.
+    let len = unsafe { QueryDosDeviceW(drive.as_ptr(), device.as_mut_ptr(), device.len() as u32) };
+    // Disks are e.g. `\Device\HarddiskVolume3` and network drives `\Device\LanmanRedirector\...`. What the
+    // usual libraries for such programs make has no name but a number in braces.
+    String::from_utf16_lossy(&device[..len as usize]).starts_with(r"\Device\Volume{")
+}
+
+/// The folder that Windows is in.
+pub fn system_folders() -> Vec<PathBuf> {
+    vec![std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)]
 }
 
 pub fn drives() -> Vec<DriveInfo> {
