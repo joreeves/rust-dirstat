@@ -9,6 +9,7 @@ mod windows;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 /// Where deleted items go, as in "Move to ...".
 pub const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
@@ -26,21 +27,69 @@ pub struct DriveInfo {
     pub free: u64,
 }
 
+/// What the system says about a file, without reading it.
+#[derive(Clone, Copy, Debug)]
+pub struct FileFacts {
+    /// The disk it is on and its number there. All names of a file (hard links) have the same.
+    pub id: (u64, u64),
+    /// How many names it has.
+    pub links: u64,
+    pub size: u64,
+    pub modified: SystemTime,
+    /// It is kept online, so that reading it would download it first.
+    pub online: bool,
+}
+
+impl FileFacts {
+    /// Whether these are about the same file as `before`, and that hasn't been written to since.
+    pub fn is_still(&self, before: &FileFacts) -> bool {
+        (self.id, self.size, self.modified) == (before.id, before.size, before.modified)
+    }
+}
+
 #[cfg(windows)]
 use self::windows as imp;
 
 #[cfg(not(windows))]
 mod imp {
+    use std::fs::{self, File};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
+    use super::FileFacts;
     use crate::scan::folder::Item;
 
     #[cfg(target_os = "linux")]
-    pub use super::linux::{drives, is_elevated, is_on_network, mount_points};
+    pub use super::linux::{drives, is_elevated, is_from_a_program, is_on_network, mount_points, system_folders};
     #[cfg(not(target_os = "linux"))]
-    pub use stubs::{drives, is_elevated, is_on_network, mount_points};
+    pub use stubs::{drives, is_elevated, is_from_a_program, is_on_network, mount_points, system_folders};
+
+    pub fn file_facts(path: &Path) -> io::Result<FileFacts> {
+        facts(&fs::metadata(path)?)
+    }
+    pub fn facts_of(file: &File) -> io::Result<FileFacts> {
+        facts(&file.metadata()?)
+    }
+    #[cfg(unix)]
+    fn facts(file: &fs::Metadata) -> io::Result<FileFacts> {
+        use std::os::unix::fs::MetadataExt;
+        if !file.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "it is not a file"));
+        }
+        Ok(FileFacts { id: (file.dev(), file.ino()), links: file.nlink(), size: file.len(), modified: file.modified()?, online: false })
+    }
+    #[cfg(not(unix))]
+    fn facts(_file: &fs::Metadata) -> io::Result<FileFacts> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub fn open_to_read(path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
+    /// (Here nothing can keep a file from being deleted.)
+    pub fn hold(path: &Path) -> io::Result<File> {
+        File::open(path)
+    }
 
     pub fn filesystem_name(_root: &Path) -> Option<String> {
         None
@@ -87,6 +136,12 @@ mod imp {
         pub fn is_on_network(_path: &Path) -> bool {
             false
         }
+        pub fn is_from_a_program(_path: &Path) -> bool {
+            false
+        }
+        pub fn system_folders() -> Vec<PathBuf> {
+            Vec::new()
+        }
         pub fn mount_points() -> HashSet<PathBuf> {
             HashSet::new()
         }
@@ -94,8 +149,8 @@ mod imp {
 }
 
 pub use imp::{
-    detach_console_if_owned, drives, file_id, filesystem_name, install_dirs, is_elevated, is_on_network, mount_points,
-    open_path, read_folder, relaunch_elevated,
+    detach_console_if_owned, drives, facts_of, file_facts, file_id, filesystem_name, hold, install_dirs, is_elevated,
+    is_from_a_program, is_on_network, mount_points, open_path, open_to_read, read_folder, relaunch_elevated, system_folders,
 };
 
 #[cfg(windows)]

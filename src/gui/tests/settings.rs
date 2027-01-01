@@ -34,7 +34,11 @@ impl SettingsFile {
             .with_step_dt(1.0 / 60.0)
             .with_accessibility_check(false)
             .allow_missing_glyphs()
-            .build_eframe(|cc| App::new(cc, method, store));
+            .build_eframe(|cc| {
+                let mut app = App::new(cc, method, store);
+                app.trash = erase;
+                app
+            });
         h.run_steps(2);
         h
     }

@@ -132,6 +132,11 @@ pub(super) fn node_table<'a>(ui: &'a mut egui::Ui, id: &'static str, columns: &C
     } else {
         None
     };
+    table(ui, id, columns, scroll_row)
+}
+
+/// A table whose rows can be clicked, with row number `scroll_row` in view.
+pub(super) fn table<'a>(ui: &'a mut egui::Ui, id: &'static str, columns: &Columns, scroll_row: Option<usize>) -> TableBuilder<'a> {
     let table = columns.add_to(
         TableBuilder::new(ui)
             .id_salt(id)

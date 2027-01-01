@@ -962,7 +962,33 @@ impl Tree {
     /// it and of the file types up to date. Returns `false` for the root or an already removed
     /// node.
     pub fn remove(&mut self, id: NodeId) -> bool {
-        if id == self.root || self.nodes[id.index()].removed {
+        self.remove_all(&[id])
+    }
+
+    /// Does what [`Self::remove`] does for each of `ids`. Returns whether it has removed any.
+    pub fn remove_all(&mut self, ids: &[NodeId]) -> bool {
+        let removed = ids.iter().filter(|&&id| self.detach(id)).count();
+        if removed > 0 {
+            self.sort_exts();
+        }
+        removed > 0
+    }
+
+    /// Whether `id`, or a folder it is in, has been removed.
+    pub fn is_removed(&self, id: NodeId) -> bool {
+        let mut cur = Some(id);
+        while let Some(r) = cur.map(|c| &self.nodes[c.index()]) {
+            if r.removed {
+                return true;
+            }
+            cur = r.parent();
+        }
+        false
+    }
+
+    /// [`Self::remove`] without putting the file types in order.
+    fn detach(&mut self, id: NodeId) -> bool {
+        if id == self.root || self.is_removed(id) {
             return false;
         }
         let n = self.node(id);
@@ -972,7 +998,6 @@ impl Tree {
         self.folder_mut(parent).children.retain(|&c| c != id);
         self.change_totals(parent, totals, Totals::default());
         self.uncount_exts(vec![id]);
-        self.sort_exts();
         true
     }
 

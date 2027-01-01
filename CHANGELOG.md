@@ -6,6 +6,18 @@ All notable changes to rust-dirstat are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Find duplicate files.** The new tab **📑 Duplicates** above the tree finds files with the same
+  contents, whatever they are called and wherever they are in the scan. What wastes the most space
+  comes first.
+- **Move copies to the Recycle Bin in one go.** Tick the ones you don't need, or all but the oldest or
+  the newest of each group. One copy always stays, and a file that has changed since the search is
+  left alone.
+- Nothing is downloaded for it: files that are only kept online are left out, and so are drives like
+  Google Drive's. So are the Windows folder and the Recycle Bin.
+- `rust-dirstat duplicates` lists them in the terminal, and with `--csv` in a file. It deletes nothing.
+
 ## [0.10.0] - 2027-01-01
 
 ### Added

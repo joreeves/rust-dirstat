@@ -1,4 +1,4 @@
-//! CSV and JSON export of a scanned tree, and CSV export of a comparison.
+//! CSV and JSON export of a scanned tree, and CSV export of a comparison and of duplicate files.
 
 use std::io::Write;
 use std::path::MAIN_SEPARATOR;
@@ -6,7 +6,9 @@ use std::path::MAIN_SEPARATOR;
 use serde::Serialize;
 
 use crate::diff::{Diff, Side};
+use crate::duplicates::Found;
 use crate::model::{NodeId, Tree, flags};
+use crate::util::format_time;
 
 fn kind(tree: &Tree, id: NodeId) -> &'static str {
     let n = tree.node(id);
@@ -87,6 +89,27 @@ pub fn write_diff_csv<W: Write>(diff: &Diff, out: W) -> anyhow::Result<()> {
         ])?;
         let children = tree.node(id).children;
         stack.extend(children.iter().rev().filter(|&&c| diff.entry(c).changes > 0).map(|&c| (c, depth + 1)));
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// Writes one CSV row per duplicate file in `tree`. Those with the same contents have the same group
+/// number, and come one after the other.
+pub fn write_duplicates_csv<W: Write>(tree: &Tree, found: &Found, out: W) -> anyhow::Result<()> {
+    let mut w = csv::Writer::from_writer(out);
+    w.write_record(["group", "path", "size_bytes", "on_disk_bytes", "modified", "hard_links"])?;
+    for (i, group) in found.groups().iter().enumerate() {
+        for file in group.files() {
+            w.write_record([
+                &(i + 1).to_string(),
+                &tree.path_or_name(file.node),
+                &file.sizes.size.to_string(),
+                &file.sizes.on_disk.to_string(),
+                &format_time(file.facts.modified),
+                &file.facts.links.to_string(),
+            ])?;
+        }
     }
     w.flush()?;
     Ok(())

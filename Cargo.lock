@@ -3279,6 +3279,7 @@ name = "rust-dirstat"
 version = "0.10.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "csv",
  "eframe",
@@ -3289,6 +3290,7 @@ dependencies = [
  "rayon",
  "resvg",
  "rfd",
+ "ring",
  "rustix 1.1.6",
  "serde",
  "serde_json",

@@ -33,7 +33,7 @@ pub(super) fn start_threads(threads: usize) -> Result<ThreadPool, ThreadPoolBuil
 /// Runs `read`, which reads a disk, on threads started for that: as many as suit the disk. If
 /// it is called on a thread of a rayon pool, `read` uses that pool instead. (That's what
 /// [`super::with_threads`] does.)
-pub(super) fn on_scan_threads<T: Send>(on_network: bool, read: impl FnOnce() -> T + Send) -> T {
+pub(crate) fn on_scan_threads<T: Send>(on_network: bool, read: impl FnOnce() -> T + Send) -> T {
     let own_threads = if rayon::current_thread_index().is_none() {
         start_threads(automatic_threads(on_network)).ok()
     } else {

@@ -51,7 +51,30 @@ impl App {
         let Some(path) = self.node_path(id) else { return };
         let kind = JobKind::Delete { epoch: self.epoch, node: id };
         let doing = format!("Moving {} to the {TRASH}…", path.display());
-        self.start_job(kind, path, doing, ctx, |path| trash::delete(path).map_err(|e| e.to_string()));
+        let trash = self.trash;
+        self.start_job(kind, path, doing, ctx, move |path| trash(&[path.to_path_buf()]));
+    }
+
+    /// Takes `gone`, which has been deleted from the disk, out of the tree on screen if that is still
+    /// the one from back then (see [`App::epoch`]). Returns `false` if that has to wait: the treemap, a
+    /// save or an export can be reading the tree, which can't change meanwhile. (Changing a copy
+    /// instead would take the window far longer than they need.)
+    pub(super) fn take_out(&mut self, epoch: u64, gone: &[NodeId]) -> bool {
+        let Some(l) = self.loaded.as_mut().filter(|_| epoch == self.epoch) else { return true };
+        let Some(tree) = Arc::get_mut(&mut l.tree) else { return false };
+        let parent = gone.first().and_then(|&id| tree.node(id).parent);
+        if tree.remove_all(gone) {
+            if let Some(duplicates) = &mut l.duplicates {
+                duplicates.forget(|node| tree.is_removed(node));
+            }
+            let selected = l.view.selected.is_some();
+            l.view.validate(tree);
+            if selected && l.view.selected.is_none() {
+                l.view.selected = parent.filter(|&p| !tree.is_removed(p));
+            }
+            self.treemap.invalidate();
+        }
+        true
     }
 
     /// Does `work` with `path` in the background. The status bar says `doing` until it is done.
@@ -92,9 +115,7 @@ impl App {
         }
     }
 
-    /// Shows what a background job did. Returns `false` if that has to wait: the treemap, a save or an
-    /// export can be reading the tree, which can't change meanwhile. (Changing a copy instead
-    /// would take the window far longer than they need.)
+    /// Shows what a background job did. Returns `false` if that has to wait (see [`Self::take_out`]).
     pub(super) fn finish_job(&mut self, kind: JobKind, path: &Path, outcome: &Outcome) -> bool {
         match (kind, outcome) {
             (JobKind::Save, Ok(())) => self.info(format!("Saved the scan to {}", path.display())),
@@ -103,17 +124,8 @@ impl App {
             (JobKind::Export, Err(e)) => self.error(format!("Export to {} failed: {e}", path.display())),
             (JobKind::Delete { .. }, Err(e)) => self.error(format!("Could not delete {}: {e}", path.display())),
             (JobKind::Delete { epoch, node }, Ok(())) => {
-                if let Some(l) = self.loaded.as_mut().filter(|_| epoch == self.epoch) {
-                    let Some(tree) = Arc::get_mut(&mut l.tree) else { return false };
-                    if tree.is_reachable(node) {
-                        let parent = tree.node(node).parent;
-                        tree.remove(node);
-                        l.view.validate(tree);
-                        if l.view.selected.is_none() {
-                            l.view.selected = parent;
-                        }
-                        self.treemap.invalidate();
-                    }
+                if !self.take_out(epoch, &[node]) {
+                    return false;
                 }
                 self.info(format!("Moved {} to the {TRASH}", path.display()));
             }

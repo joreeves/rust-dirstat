@@ -1,10 +1,13 @@
-//! Small helpers shared by the CLI and the GUI: mostly for showing numbers, and one for writing files.
+//! Small helpers shared by the CLI and the GUI: mostly for showing numbers and times, and one for
+//! writing files.
 
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Local};
 
 use crate::model::Sizes;
 
@@ -22,6 +25,20 @@ pub fn format_size(bytes: u64) -> String {
     }
     let decimals = if value >= 100.0 { 0 } else if value >= 10.0 { 1 } else { 2 };
     format!("{value:.decimals$} {}", UNITS[unit])
+}
+
+/// Reads a size like `10MB`, `1.5 GiB` or `4096`. As everywhere in here, a unit is 1024 of the one
+/// before it, whether it is written as `M`, `MB` or `MiB`.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let text = text.trim();
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len()));
+    let unit = unit.trim().to_ascii_uppercase();
+    let prefix = unit.strip_suffix("IB").or_else(|| unit.strip_suffix('B')).unwrap_or(&unit);
+    let power = ["", "K", "M", "G", "T"].iter().position(|&p| p == prefix).filter(|_| unit != "IB");
+    match (number.parse::<f64>(), power) {
+        (Ok(number), Some(power)) => Ok((number * 1024f64.powi(power as i32)) as u64),
+        _ => Err("give a size such as 500KB, 10MB or 1.5GB".to_owned()),
+    }
 }
 
 /// Both sizes of something, e.g. `1.50 GiB (1.52 GiB on disk)`.
@@ -59,6 +76,11 @@ pub fn format_ago(since: Duration) -> String {
     format!("{} {unit}{} ago", format_count(n), if n == 1 { "" } else { "s" })
 }
 
+/// A point in time as the clock on the wall shows it, e.g. `2026-12-31 18:05`.
+pub fn format_time(at: SystemTime) -> String {
+    DateTime::<Local>::from(at).format("%Y-%m-%d %H:%M").to_string()
+}
+
 /// Percentage of `part` in `whole` (0 when `whole` is 0).
 pub fn percent(part: u64, whole: u64) -> f64 {
     if whole == 0 { 0.0 } else { part as f64 * 100.0 / whole as f64 }
@@ -93,6 +115,31 @@ mod tests {
         assert_eq!(format_size(1536), "1.50 KiB");
         assert_eq!(format_size(15 * 1024 * 1024), "15.0 MiB");
         assert_eq!(format_size(500 * 1024 * 1024 * 1024), "500 GiB");
+    }
+
+    #[test]
+    fn sizes_are_read() {
+        for (text, size) in [
+            ("0", 0),
+            ("4096", 4096),
+            ("500 b", 500),
+            ("1k", 1024),
+            ("10MB", 10 << 20),
+            ("1.5 GiB", 3 << 29),
+            (" 2TB ", 2 << 40),
+        ] {
+            assert_eq!(parse_size(text), Ok(size), "{text:?}");
+        }
+        for text in ["", "MB", "-1", "1.2.3", "10 XB", "10 iB", "ten", "1 MB more"] {
+            assert!(parse_size(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn times_are_local() {
+        use chrono::TimeZone;
+        let at = Local.with_ymd_and_hms(2026, 7, 3, 9, 5, 59).unwrap();
+        assert_eq!(format_time(at.into()), "2026-07-03 09:05");
     }
 
     #[test]
