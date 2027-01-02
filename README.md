@@ -78,6 +78,8 @@ Download either of these:
   - Silent install: `setup.exe /VERYSILENT /TASKS="addtopath"`.
 - **Portable zip:** `rust-dirstat-vX.Y.Z-windows-x64.zip`. Unzip it and run `rust-dirstat.exe`.
 
+**PCs with an ARM processor**, such as a Snapdragon, have their own files: `…-windows-arm64-setup.exe` and `…-windows-arm64.zip`. To see which kind you have, look at **Settings > System > About > System type**. On Windows 11 the x64 version runs there too, only slower. To switch from that to the ARM version, run the ARM installer once: it replaces the x64 version and keeps your options, and later updates are for ARM too.
+
 The files aren't code-signed, so Windows SmartScreen may warn the first time you run them.
 
 ### Linux
@@ -253,7 +255,7 @@ cargo build --release
 # binary: target\release\rust-dirstat.exe (target/release/rust-dirstat on Linux)
 ```
 
-Requires Rust 1.95+ (edition 2024), and on Linux a C compiler such as gcc. Windows and Linux are built and tested for every change. The MFT scanner is Windows-only.
+Requires Rust 1.95+ (edition 2024). On Linux it also needs a C compiler such as gcc, and on Windows on ARM `clang`, from [LLVM](https://releases.llvm.org/) or the Visual Studio installer. Windows (x64 and ARM) and Linux are built and tested for every change. The MFT scanner is Windows-only.
 
 ## Tests
 
@@ -289,10 +291,10 @@ cargo test --lib readme_screenshots -- --ignored   # writes docs/screenshots/*.p
 - **Version numbers** follow [Semantic Versioning](https://semver.org/). The version in `Cargo.toml` is the single source: `rust-dirstat --version` and the window title both show it.
 - **Changelog:** each pull request adds its user-visible changes under **Unreleased** in [CHANGELOG.md](CHANGELOG.md). A release turns those notes into its own section.
 - **Builds:** the [Build and release](.github/workflows/release.yml) workflow runs on every pull request and every push to `main`:
-  - runs clippy, the tests (on Windows also those of the MFT scanner on the runner's own disk) and a release build, on Windows and on Linux (in an Ubuntu 22.04 container, so that the program also runs on older systems);
+  - runs clippy, the tests (on Windows also those of the MFT scanner on the runner's own disk) and a release build, on Windows (x64 and ARM) and on Linux (in an Ubuntu 22.04 container, so that the program also runs on older systems);
   - builds the tar.gz for Linux, unpacks it and checks that the program scans and opens its window;
-  - builds the zip and the installer (from [installer/rust-dirstat.iss](installer/rust-dirstat.iss), using a pinned Inno Setup 6);
-  - on the Windows runner, installs the latest published release, upgrades it to this build, reinstalls and uninstalls, checking each step;
+  - builds the zips and the installers (from [installer/rust-dirstat.iss](installer/rust-dirstat.iss), using a pinned Inno Setup 6);
+  - on the Windows runners, installs the latest published release, upgrades it to this build, reinstalls and uninstalls, checking each step. On ARM that release is the x64 version, so this also checks switching from one to the other;
   - attaches the packages to the run as artifacts.
 
 **Releases are automatic.** Merging a pull request that changes the app publishes a new release; there's nothing to run by hand. The run on `main`:
@@ -303,11 +305,11 @@ cargo test --lib readme_screenshots -- --ignored   # writes docs/screenshots/*.p
    - or the version in `Cargo.toml`, if a pull request set it higher by hand (for example 1.0.0);
 2. builds and checks that version as above;
 3. commits it to `main` as **Release vX.Y.Z** (`Cargo.toml`, `Cargo.lock`, and the notes moved under a dated heading in the changelog), and tags that commit;
-4. publishes the GitHub release with the installer, the zip, the tar.gz, `SHA256SUMS.txt` and the changelog notes.
+4. publishes the GitHub release with the installers, the zips, the tar.gz, `SHA256SUMS.txt` and the changelog notes.
 
 Merges that only touch docs, the workflow or scripts are built but not released. A pull request's run summary says what merging it would release. Installed copies see new releases through the update check.
 
-To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC.exe /DAppVersion=X.Y.Z installer\rust-dirstat.iss` after `cargo build --release`. The setup file is written to `dist\`.
+To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC.exe /DAppVersion=X.Y.Z installer\rust-dirstat.iss` after `cargo build --release`. On a PC with an ARM processor, add `/DArch=arm64`. The setup file is written to `dist\`.
 
 ## Code map
 
@@ -335,6 +337,7 @@ To build the installer locally, install [Inno Setup 6](https://jrsoftware.org/is
 | `installer/rust-dirstat.iss` | Inno Setup script for the installer |
 | `assets/` | App icon: `icon.svg` (with `icon-small.svg` for 16–24 px) is the source; `rust-dirstat.ico` and `icon-256.png` are generated from it by `cargo run --example make_icon` |
 | `build.rs` | Embeds the icon and version details in `rust-dirstat.exe` |
+| `.cargo/config.toml` | Builds the C runtime into `rust-dirstat.exe`, so that it also starts where that isn't installed |
 
 ## License
 

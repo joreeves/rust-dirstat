@@ -22,8 +22,11 @@ pub const OPT_OUT_ENV: &str = "DIRSTAT_NO_UPDATE_CHECK";
 /// What the installer registers this app as: `AppId` in `installer/rust-dirstat.iss`, plus the
 /// ending that Inno Setup adds.
 const INSTALLED_AS: &str = "{DB059964-EBA6-4B8E-8030-F47D5D9EDF5B}_is1";
-/// How the release workflow names the installer: `rust-dirstat-vX.Y.Z-windows-x64-setup.exe`.
-const INSTALLER_SUFFIX: &str = "-windows-x64-setup.exe";
+/// How the release workflow names the installer for the kind of processor that this build is for:
+/// `rust-dirstat-vX.Y.Z-windows-x64-setup.exe`. So an x64 copy on a PC with an ARM processor, where
+/// it runs too, stays one.
+const INSTALLER_SUFFIX: &str =
+    if cfg!(target_arch = "aarch64") { "-windows-arm64-setup.exe" } else { "-windows-x64-setup.exe" };
 
 pub fn releases_page() -> String {
     format!("https://github.com/{REPO}/releases")
@@ -61,7 +64,7 @@ pub struct Release {
     pub tag: String,
     /// The release's web page (notes and downloads).
     pub url: String,
-    /// The Windows installer, if the release has one.
+    /// The Windows installer for this kind of processor, if the release has one.
     pub installer: Option<Asset>,
 }
 
@@ -283,16 +286,20 @@ mod tests {
     fn finds_the_installer_among_the_assets() {
         let body = r#"{"tag_name":"v0.4.0","assets":[
             {"name":"SHA256SUMS.txt","browser_download_url":"https://example.invalid/sums","size":212},
-            {"name":"rust-dirstat-v0.4.0-windows-x64.zip","browser_download_url":"https://example.invalid/zip","size":7765504},
-            {"name":"rust-dirstat-v0.4.0-windows-x64-setup.exe","browser_download_url":"https://example.invalid/setup","size":7286437}
+            {"name":"rust-dirstat-v0.4.0-windows-arm64.zip","browser_download_url":"https://example.invalid/arm64-zip","size":7165504},
+            {"name":"rust-dirstat-v0.4.0-windows-arm64-setup.exe","browser_download_url":"https://example.invalid/arm64-setup","size":6286437},
+            {"name":"rust-dirstat-v0.4.0-windows-x64.zip","browser_download_url":"https://example.invalid/x64-zip","size":7765504},
+            {"name":"rust-dirstat-v0.4.0-windows-x64-setup.exe","browser_download_url":"https://example.invalid/x64-setup","size":7286437}
         ]}"#;
         let Outcome::Available(release) = parse_latest(body, Version(0, 3, 0)).unwrap() else { panic!("newer") };
+        // The one for the kind of processor that this build is for.
+        let (arch, size) = if cfg!(target_arch = "aarch64") { ("arm64", 6286437) } else { ("x64", 7286437) };
         assert_eq!(
             release.installer,
             Some(Asset {
-                name: "rust-dirstat-v0.4.0-windows-x64-setup.exe".into(),
-                url: "https://example.invalid/setup".into(),
-                size: 7286437,
+                name: format!("rust-dirstat-v0.4.0-windows-{arch}-setup.exe"),
+                url: format!("https://example.invalid/{arch}-setup"),
+                size,
             })
         );
         let Outcome::Available(bare) = parse_latest(r#"{"tag_name":"v0.4.0","assets":[]}"#, Version(0, 3, 0)).unwrap() else {

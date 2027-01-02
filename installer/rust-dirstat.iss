@@ -1,8 +1,9 @@
 ; Inno Setup 6 script for the rust-dirstat installer (setup.exe).
 ;
 ; The release workflow builds it with:
-;   ISCC.exe /DAppVersion=0.1.0 /DOutputName=rust-dirstat-v0.1.0-windows-x64-setup installer\rust-dirstat.iss
-; after `cargo build --release`. The setup file is written to dist\.
+;   ISCC.exe /DAppVersion=0.1.0 /DArch=x64 installer\rust-dirstat.iss
+; after `cargo build --release`. The setup file is written to dist\. Arch is the kind of processor
+; that the program was built for: x64 (the default) or arm64. The x64 one also installs on ARM.
 ;
 ; The installer:
 ;   - installs for the current user without an admin prompt (admins can pick "all users");
@@ -17,6 +18,16 @@
 #ifndef AppVersion
   #error Pass the version, e.g. /DAppVersion=0.1.0
 #endif
+#ifndef Arch
+  #define Arch "x64"
+#endif
+#if Arch == "x64"
+  #define Processors "x64compatible"
+#elif Arch == "arm64"
+  #define Processors "arm64"
+#else
+  #error Arch must be x64 or arm64
+#endif
 #ifndef SourceDir
   #define SourceDir "..\target\release"
 #endif
@@ -24,7 +35,7 @@
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputName
-  #define OutputName "rust-dirstat-v" + AppVersion + "-windows-x64-setup"
+  #define OutputName "rust-dirstat-v" + AppVersion + "-windows-" + Arch + "-setup"
 #endif
 
 #define AppName "rust-dirstat"
@@ -49,8 +60,8 @@ DefaultDirName={autopf}\{#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#Processors}
+ArchitecturesInstallIn64BitMode={#Processors}
 MinVersion=10.0
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputName}

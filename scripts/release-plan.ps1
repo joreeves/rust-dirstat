@@ -9,8 +9,8 @@
     unless -Apply is given).
 
     - Last release: the highest vX.Y.Z tag.
-    - Something to release: any change since then under src/, assets/ or installer/, or to
-      build.rs, Cargo.toml or Cargo.lock. Changes only to docs, the workflow or scripts are
+    - Something to release: any change since then under src/, assets/, installer/ or .cargo/, or
+      to build.rs, Cargo.toml or Cargo.lock. Changes only to docs, the workflow or scripts are
       not released.
     - New version: the version in Cargo.toml when it is higher than the last release (set it
       in a pull request for a bigger jump, such as 1.0.0). Otherwise the next minor version
@@ -33,7 +33,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repoUrl = 'https://github.com/joreeves/rust-dirstat'
-$appPaths = @('src', 'assets', 'installer', 'build.rs', 'Cargo.toml', 'Cargo.lock')
+$appPaths = @('src', 'assets', 'installer', '.cargo', 'build.rs', 'Cargo.toml', 'Cargo.lock')
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $root = Split-Path -Parent $PSScriptRoot
 

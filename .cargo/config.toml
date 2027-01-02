@@ -1,0 +1,4 @@
+# The Windows program brings Microsoft's C runtime with it. Otherwise it needs VCRUNTIME140.dll,
+# which Windows itself doesn't have, and doesn't start where no other program has installed it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

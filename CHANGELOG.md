@@ -17,6 +17,14 @@ All notable changes to rust-dirstat are listed here. The format follows
 - Nothing is downloaded for it: files that are only kept online are left out, and so are drives like
   Google Drive's. So are the Windows folder and the Recycle Bin.
 - `rust-dirstat duplicates` lists them in the terminal, and with `--csv` in a file. It deletes nothing.
+- **A version for Windows on ARM**, with its own installer and zip (`…-windows-arm64…`). It is faster
+  there than the x64 version. Running the ARM installer once switches an x64 copy over; after that,
+  updates are for ARM too.
+
+### Fixed
+
+- The Windows version also starts on a PC without Microsoft's Visual C++ runtime. It said that
+  `VCRUNTIME140.dll` was not found.
 
 ## [0.10.0] - 2027-01-01
 

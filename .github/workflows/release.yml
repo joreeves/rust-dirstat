@@ -1,6 +1,6 @@
 # Builds, tests and packages the Windows and Linux versions, and publishes releases.
-#   - Every run (pull requests, pushes to main, manual runs): the installer and zip for Windows
-#     and the tar.gz for Linux are attached to the run as artifacts.
+#   - Every run (pull requests, pushes to main, manual runs): the installers and zips for Windows
+#     (x64 and ARM) and the tar.gz for Linux are attached to the run as artifacts.
 #   - Releases are automatic: a push to main that changes the app is released as a new version
 #     (scripts/release-plan.ps1 decides what counts and picks the number). The run builds that
 #     version, commits it to main (Cargo.toml, Cargo.lock and the dated CHANGELOG.md section),
@@ -77,8 +77,15 @@ jobs:
           retention-days: 14
 
   windows:
+    name: windows (${{ matrix.arch }})
     needs: plan
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false  # the other one's result is worth knowing too
+      matrix:
+        include:
+          - { arch: x64, runner: windows-latest }
+          - { arch: arm64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30  # a full run takes about 10; don't let a hang hold the runner for hours
     defaults:
       run:
@@ -137,14 +144,14 @@ jobs:
       - name: Package
         id: package
         run: |
-          $name = "rust-dirstat-${{ needs.plan.outputs.label }}-windows-x64"
+          $name = "rust-dirstat-${{ needs.plan.outputs.label }}-windows-${{ matrix.arch }}"
           # Portable zip.
           New-Item -ItemType Directory -Force dist/$name | Out-Null
           Copy-Item target/release/rust-dirstat.exe, README.md, CHANGELOG.md, LICENSE dist/$name
           Compress-Archive -Path dist/$name/* -DestinationPath dist/$name.zip
           Remove-Item -Recurse dist/$name
           # Installer.
-          & $env:ISCC /Q "/DAppVersion=${{ needs.plan.outputs.version }}" "/DOutputName=$name-setup" installer/rust-dirstat.iss
+          & $env:ISCC /Q "/DAppVersion=${{ needs.plan.outputs.version }}" "/DArch=${{ matrix.arch }}" "/DOutputName=$name-setup" installer/rust-dirstat.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
           "name=$name" >> $env:GITHUB_OUTPUT
 
@@ -215,9 +222,20 @@ jobs:
             if ($sent -lt $min -or $sent -gt $max) { throw "$what sent $sent environment-change broadcasts (expected $min to $max)" }
           }
 
-          # Upgrade test: install the latest published release first, if there is one.
+          # What kind of processor a program was built for, from its header.
+          function Arch($program) {
+            $bytes = [IO.File]::ReadAllBytes($program)
+            $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+            switch ($machine) { 0x8664 { 'x64' } 0xAA64 { 'arm64' } default { "0x{0:X4}" -f $machine } }
+          }
+          # A clean Windows doesn't have the C runtime's DLL: the program has to do without it.
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes('target/release/rust-dirstat.exe'))
+          if ($text -match '(?i)(vcruntime|msvcp)\d+\w*\.dll') { throw "the program needs $($Matches[0]), which Windows doesn't have" }
+
+          # Upgrade test: install the latest published release first, if there is one. On ARM that
+          # is the x64 one too, as on a PC that has had it since before there was one for ARM.
           $previous = "$env:RUNNER_TEMP\previous-release"
-          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*-setup.exe' --dir $previous --clobber
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*-windows-x64-setup.exe' --dir $previous --clobber
           $old = Get-ChildItem $previous -Filter '*-setup.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($old) { "Installing the previous release: $($old.Name)"; Install $old.FullName } else { "No previous release to upgrade from." }
 
@@ -227,6 +245,7 @@ jobs:
           if ($old) { ExpectBroadcasts $before 0 0 'the upgrade' } else { ExpectBroadcasts $before 1 9 'the first install' }
           $out = & $exe --version
           if ($out -ne "rust-dirstat ${{ needs.plan.outputs.version }}") { throw "unexpected --version output: $out" }
+          if ((Arch $exe) -ne '${{ matrix.arch }}') { throw "the installed program is for $(Arch $exe)" }
           if (Test-Path (Join-Path $dir 'dirstat.exe')) { throw "upgrade left the old dirstat.exe behind" }
           if (-not (Test-Path $shortcut)) { throw "no Start menu shortcut at $shortcut" }
           $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
@@ -357,7 +376,7 @@ jobs:
           path: dist/*
           retention-days: 14
 
-  # Collects both builds. On main, when the app has changed, it publishes them.
+  # Collects all builds. On main, when the app has changed, it publishes them.
   release:
     needs: [plan, windows, linux]
     runs-on: ubuntu-latest
@@ -377,7 +396,7 @@ jobs:
         run: |
           cd dist
           name="rust-dirstat-${{ needs.plan.outputs.label }}"
-          sha256sum "$name-linux-x64.tar.gz" "$name-windows-x64-setup.exe" "$name-windows-x64.zip" > SHA256SUMS.txt
+          sha256sum "$name-linux-x64.tar.gz" "$name"-windows-{arm64,x64}{-setup.exe,.zip} > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - uses: actions/download-artifact@v8
